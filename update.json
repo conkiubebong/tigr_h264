@@ -14,7 +14,7 @@
     "deblock",
     "codec"
   ],
-  "latest": "v0.4.0",
+  "latest": "v0.4.1",
   "versions": {
     "v0.2.2": {
       "dependencies": {},
@@ -32,6 +32,12 @@
       "url": "https://github.com/conkiubebong/tigr_h264/releases/download/v0.4.0/tigr_h264-v0.4.0.zip",
       "sha256": "2698e12d906afed6675e6edde54f11a97e3d4630bcaadeb53c67fde4b6dc60e3",
       "date": "2026-12-15",
+      "dependencies": {}
+    },
+    "v0.4.1": {
+      "url": "https://github.com/conkiubebong/tigr_h264/releases/download/v0.4.1/tigr_h264-v0.4.1.zip",
+      "sha256": "61660a1851b8d0166b37d3f48486a747673a9e3a3fb5c3e3429d95d2c5626948",
+      "date": "2026-12-23",
       "dependencies": {}
     }
   },
