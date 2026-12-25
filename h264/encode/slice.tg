@@ -16,6 +16,10 @@ MB_INTRA: int = 0
 MB_INTER: int = 1
 MB_SKIP: int = 2
 
+# Vectors and their predictors lie within -2000..2000 quarter samples (the
+# limits of se_inter_mb), so a difference lies within -4000..4000.
+MVD_BIAS: int = 4096
+
 # Forward multipliers for qp % 6 and the position classes of NORM_ADJUST.
 QUANT_MF: list[int] = [13107, 5243, 8066, 11916, 4660, 7490, 10082, 4194, 6554,
                        9362, 3647, 5825, 8192, 3355, 5243, 7282, 2893, 4559]
@@ -58,7 +62,7 @@ class SliceEnc:
     nzu: list[int]
     nzv: list[int]
     kind: list[int]         # per macroblock
-    mvbits: list[int]       # bits of se(v) for v in -2048..2047
+    mvbits: list[int]       # bits of se(v) at v + MVD_BIAS
     # picture state
     idr: int
     qp: int
@@ -169,10 +173,10 @@ def se_attach(c: SliceEnc, base: int):
     c.nzu.resize((l.mbw * l.mbh * 4))
     c.nzv.resize((l.mbw * l.mbh * 4))
     c.kind.resize((l.mbw * l.mbh))
-    c.mvbits.resize(4096)
+    c.mvbits.resize(2 * MVD_BIAS)
     i = 0
-    while i < 4096:
-        v = i - 2048
+    while i < 2 * MVD_BIAS:
+        v = i - MVD_BIAS
         code = 2 * v - 1
         if v <= 0:
             code = 0 - 2 * v
@@ -347,7 +351,7 @@ def se_try(c: SliceEnc, x: int, y: int):
     if qx < c.min_x or qx > c.max_x or qy < c.min_y or qy > c.max_y:
         return
     l = c.lay
-    rate = c.lambda_ * (c.mvbits[qx - c.mvpx + 2048] + c.mvbits[qy - c.mvpy + 2048])
+    rate = c.lambda_ * (c.mvbits[qx - c.mvpx + MVD_BIAS] + c.mvbits[qy - c.mvpy + MVD_BIAS])
     if rate >= c.cost:
         return
     at = (c.mby * 16 + y) * l.ys + c.mbx * 16 + x
@@ -473,7 +477,7 @@ def se_try_sub(c: SliceEnc, ix: int, iy: int, qx: int, qy: int):
     if mx < c.min_x or mx > c.max_x or my < c.min_y or my > c.max_y:
         return
     l = c.lay
-    rate = c.lambda_ * (c.mvbits[mx - c.mvpx + 2048] + c.mvbits[my - c.mvpy + 2048])
+    rate = c.lambda_ * (c.mvbits[mx - c.mvpx + MVD_BIAS] + c.mvbits[my - c.mvpy + MVD_BIAS])
     if rate >= c.cost:
         return
     se_planes(c, qx, qy)

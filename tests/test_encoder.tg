@@ -86,7 +86,99 @@ def run(w: int, h: int, slices: int, qp: int) -> int:
     mem.free(out)
     return idrs
 
+def check_decodes(dec: H264Decoder, out: int, n: int, enc: H264Encoder, rec: int, size: int):
+    """The access unit at out decodes to exactly the reconstruction."""
+    data: list[int] = []
+    data.resize(n)
+    i = 0
+    while i < n:
+        data[i] = mem.read_u8(out + i)
+        i += 1
+    starts: list[int] = []
+    ends: list[int] = []
+    nals = annexb_split(data, starts, ends)
+    pictures = 0
+    k = 0
+    while k < nals:
+        if h264_decode_nal(dec, data, starts[k], ends[k]) == H264_PICTURE:
+            pictures += 1
+        k += 1
+    assert pictures == 1
+    h264enc_recon_i420(enc, rec)
+    got: list[int] = []
+    h264_frame_i420(dec, got)
+    assert len(got) == size
+    i = 0
+    while i < size:
+        assert got[i] == mem.read_u8(rec + i)
+        i += 1
+
+def noise(x: int, y: int) -> int:
+    v = (x * 7919 + y * 104729 + 12345) % 65521
+    v = (v * v + 7 * v) % 65521
+    return 16 + (v >> 4) % 220
+
+def far_apart_vectors():
+    """Neighbouring macroblocks whose vectors differ by more than 512
+    samples: the left part of a row moved 490 samples one way, the right part
+    100 the other. The vector cost table once covered only half of the
+    possible differences, which ended a slice process with an index trap."""
+    w = 1280
+    h = 32
+    cfg = H264EncConfig()
+    cfg.width = w
+    cfg.height = h
+    cfg.fixed_qp = 20
+    enc = H264Encoder()
+    assert h264enc_open(enc, cfg)
+    size = w * h * 3 // 2
+    src = mem.alloc(size)
+    rec = mem.alloc(size)
+    cap = h264enc_max_bytes(enc)
+    out = mem.alloc(cap)
+    dec = H264Decoder()
+    h264_init(dec)
+    mem.fill(src + w * h, 128, w * h // 2)
+    f = 0
+    while f < 2:
+        y = 0
+        while y < h:
+            x = 0
+            while x < w:
+                at = x
+                if f == 1 and x >= 512 and x < 768:
+                    at = x - 490
+                elif f == 1 and x >= 768 and x < 1152:
+                    at = x + 100
+                mem.write_u8(src + y * w + x, noise(at, y))
+                x += 1
+            y += 1
+        if f == 1:
+            # hand the encoder the vectors as predictors from the previous
+            # picture: no search finds noise this far away by itself
+            mbx = 0
+            while mbx < w // 16:
+                v = 0
+                if mbx >= 32 and mbx < 48:
+                    v = -1960
+                elif mbx >= 48 and mbx < 72:
+                    v = 400
+                mb = 0
+                while mb < h // 16:
+                    mem.write_i32(enc.base + enc.lay.mv + 8 * (mb * (w // 16) + mbx), v)
+                    mb += 1
+                mbx += 1
+        n = h264enc_encode(enc, src, w, src + w * h, w // 2, src + w * h * 5 // 4, w // 2, out, cap)
+        assert n > 0
+        check_decodes(dec, out, n, enc, rec, size)
+        f += 1
+    h264enc_close(enc)
+    mem.free(src)
+    mem.free(rec)
+    mem.free(out)
+
 def main():
+    far_apart_vectors()
     # pictures 0, 5 (forced) and 13 (gop 8) are IDR pictures
     assert run(96, 64, 1, -1) == 3
     assert run(90, 50, 3, -1) == 3
