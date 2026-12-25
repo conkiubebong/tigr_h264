@@ -7,7 +7,15 @@ $out = Join-Path ([IO.Path]::GetTempPath()) ('tigr_h264-tests-' + [guid]::NewGui
 New-Item -ItemType Directory $out | Out-Null
 $failed = 0
 
-foreach ($test in @('test_bits', 'test_limits')) {
+$tests = @('test_bits', 'test_limits')
+# the encoder needs a compiler with the mem video kernels
+$probe = Join-Path $out 'probe.tg'
+Set-Content $probe -Encoding ascii "import mem`ndef main():`n    print(mem.sad_u8_rect(0, 4, 0, 4, 4, 4))`nmain()"
+& $Daomai build $probe -o (Join-Path $out 'probe.exe') *> $null
+if ($LASTEXITCODE -eq 0) { $tests += 'test_encoder' }
+else { Write-Host 'SKIPPED test_encoder: this compiler has no mem video kernels' }
+
+foreach ($test in $tests) {
     $exe = Join-Path $out "$test.exe"
     & $Daomai build (Join-Path $PSScriptRoot "$test.tg") --path $root --path (Join-Path $PSScriptRoot 'support') --strict --release -o $exe
     if ($LASTEXITCODE -ne 0) { Write-Host "FAILED $test (build)"; $failed++ }

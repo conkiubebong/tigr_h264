@@ -1,0 +1,102 @@
+# The encoder's streams decoded by this repository's decoder: every decoded
+# picture must equal the encoder's reconstruction. Covers cropping, several
+# slices, forced keyframes, a bitrate change and an invalid configuration.
+# Needs a compiler with the `mem` video kernels.
+
+import mem
+from h264_bits import annexb_split
+from h264_state import H264Decoder, H264_PICTURE
+from h264_decoder import h264_init, h264_decode_nal
+from h264_output import h264_frame_i420
+from h264_encoder import H264EncConfig, H264Encoder, h264enc_check, h264enc_open, h264enc_close, h264enc_force_keyframe, h264enc_set_bitrate, h264enc_max_bytes, h264enc_encode, h264enc_recon_i420
+
+def draw(src: int, w: int, h: int, f: int):
+    """A moving textured pattern with a changing block."""
+    y = 0
+    while y < h:
+        x = 0
+        while x < w:
+            v = ((x + 3 * f) * 5 + (y + f) * 3 + ((x + 3 * f) // 9) * ((y + f) // 7) * 11) & 255
+            if x > 20 + 2 * f and x < 52 + 2 * f and y > 12 and y < 40:
+                v = (x * y + 17 * f) & 255
+            mem.write_u8(src + y * w + x, v)
+            x += 1
+        y += 1
+    c = w * h
+    while c < w * h * 3 // 2:
+        mem.write_u8(src + c, 96 + ((c + 2 * f) % 64))
+        c += 1
+
+def run(w: int, h: int, slices: int, qp: int) -> int:
+    cfg = H264EncConfig()
+    cfg.width = w
+    cfg.height = h
+    cfg.slices = slices
+    cfg.fixed_qp = qp
+    cfg.bitrate = 500000
+    cfg.gop = 8
+    enc = H264Encoder()
+    assert h264enc_open(enc, cfg)
+    size = w * h * 3 // 2
+    src = mem.alloc(size)
+    rec = mem.alloc(size)
+    cap = h264enc_max_bytes(enc)
+    out = mem.alloc(cap)
+    dec = H264Decoder()
+    h264_init(dec)
+    idrs = 0
+    f = 0
+    while f < 14:
+        draw(src, w, h, f)
+        if f == 5:
+            h264enc_force_keyframe(enc)
+        if f == 7:
+            h264enc_set_bitrate(enc, 200000)
+        n = h264enc_encode(enc, src, w, src + w * h, w // 2, src + w * h * 5 // 4, w // 2, out, cap)
+        assert n > 0
+        idrs += enc.last_idr
+        h264enc_recon_i420(enc, rec)
+        data: list[int] = []
+        data.resize(n)
+        i = 0
+        while i < n:
+            data[i] = mem.read_u8(out + i)
+            i += 1
+        starts: list[int] = []
+        ends: list[int] = []
+        nals = annexb_split(data, starts, ends)
+        pictures = 0
+        k = 0
+        while k < nals:
+            if h264_decode_nal(dec, data, starts[k], ends[k]) == H264_PICTURE:
+                pictures += 1
+            k += 1
+        assert pictures == 1
+        got: list[int] = []
+        h264_frame_i420(dec, got)
+        assert len(got) == size
+        i = 0
+        while i < size:
+            assert got[i] == mem.read_u8(rec + i)
+            i += 1
+        f += 1
+    h264enc_close(enc)
+    mem.free(src)
+    mem.free(rec)
+    mem.free(out)
+    return idrs
+
+def main():
+    # pictures 0, 5 (forced) and 13 (gop 8) are IDR pictures
+    assert run(96, 64, 1, -1) == 3
+    assert run(90, 50, 3, -1) == 3
+    assert run(64, 48, 2, 12) == 3
+    assert run(64, 48, 1, 44) == 3
+    bad = H264EncConfig()
+    bad.width = 101
+    assert h264enc_check(bad) != ""
+    enc = H264Encoder()
+    assert not h264enc_open(enc, bad)
+    print("test_encoder ok")
+
+main()

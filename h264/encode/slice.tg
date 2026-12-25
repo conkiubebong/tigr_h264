@@ -8,7 +8,7 @@ from h264_tables import BLK_X, BLK_Y, CBP_INTER, CHROMA_QP, NORM_ADJUST, POS_CLA
 from h264.encode.bits import EncBits, eb_reset, eb_bit, eb_ue, eb_se, eb_trailing, eb_emit_nal
 from h264.encode.headers import enc_slice_header
 from h264.encode.session import Layout, layout_init, slice_first_row, PAD, H_WIDTH, H_HEIGHT, H_SLICES, H_IDR, H_QP, H_FRAME_NUM, H_IDR_ID, H_CUR, H_SEARCH, H_SLICE_LEN, H_SLICE_INTRA
-from h264.encode.pixels import sad16, sad16_avg, copy_block, avg_block, filt6, filt_hv, mc_luma16, mc_chroma, i16_pred, chroma_pred
+from h264.encode.pixels import sad16, sad16_avg, copy_block, filt_hv, mc_luma16, mc_chroma, i16_pred, chroma_pred
 from h264.encode.residual import quant_block, luma_dc_quant, luma_dc_scale, chroma_dc_quant, chroma_dc_scale, recon_block, cavlc_block
 from h264.encode.loopfilter import lf_edge
 
@@ -37,13 +37,16 @@ S_DQ_Y: int = 4736
 S_QT_C: int = 4864
 S_DQ_C: int = 4992
 S_CAVLC: int = 5120         # 32 words
+S_DCLEV16: int = 16384     # 16 i16 words
+S_COEF: int = 16416          # 16 i16 words: a block being reconstructed
+S_AVG: int = 16448          # 384
 S_NZLIST: int = 5376        # 2 * 16 words: non-zero counts of the macroblock
 S_PL_G: int = 5632          # 24 x 18 planes of the sub-sample search
 S_PL_B: int = 6080
 S_PL_H: int = 6528
 S_PL_J: int = 6976
 S_TMP: int = 7680           # interpolation scratch
-S_BYTES: int = 16384
+S_BYTES: int = 16896
 
 class SliceEnc:
     lay: Layout
@@ -190,8 +193,8 @@ def se_tables(c: SliceEnc, qt: int, dq: int, qp: int):
     i = 0
     while i < 16:
         k = POS_CLASS[i]
-        mem.write_i64(qt + 8 * i, QUANT_MF[m * 3 + k])
-        mem.write_i64(dq + 8 * i, NORM_ADJUST[m * 3 + k] << (qp // 6))
+        mem.write_u16(qt + 2 * i, QUANT_MF[m * 3 + k])
+        mem.write_u16(dq + 2 * i, NORM_ADJUST[m * 3 + k] << (qp // 6))
         i += 1
 
 def se_begin(c: SliceEnc, s: int):
@@ -348,7 +351,7 @@ def se_try(c: SliceEnc, x: int, y: int):
     if rate >= c.cost:
         return
     at = (c.mby * 16 + y) * l.ys + c.mbx * 16 + x
-    d = sad16(c.src_y + (c.mby * l.cw + c.mbx) * 16, l.cw, c.ref_y + at, l.ys, c.cost - rate)
+    d = sad16(c.src_y + (c.mby * l.cw + c.mbx) * 16, l.cw, c.ref_y + at, l.ys)
     if d + rate < c.cost:
         c.cost = d + rate
         c.sad = d
@@ -477,9 +480,9 @@ def se_try_sub(c: SliceEnc, ix: int, iy: int, qx: int, qy: int):
     src = c.src_y + (c.mby * l.cw + c.mbx) * 16
     d = 0
     if c.pl2 == 0:
-        d = sad16(src, l.cw, c.pl1, 24, c.cost - rate)
+        d = sad16(src, l.cw, c.pl1, 24)
     else:
-        d = sad16_avg(src, l.cw, c.pl1, c.pl2, 24, c.cost - rate)
+        d = sad16_avg(src, l.cw, c.pl1, c.pl2, 24, c.scr + S_AVG)
     if d + rate < c.cost:
         c.cost = d + rate
         c.sad = d
@@ -493,8 +496,8 @@ def se_subpel(c: SliceEnc):
     s = c.scr
     g = c.ref_y + (c.mby * 16 + (iy >> 2) - 1) * l.ys + c.mbx * 16 + (ix >> 2) - 1
     copy_block(s + S_PL_G, 24, g, l.ys, 24, 19)
-    filt6(s + S_PL_B, 24, g, l.ys, 1, 24, 19)
-    filt6(s + S_PL_H, 24, g, l.ys, l.ys, 24, 18)
+    mem.sixtap_h_u8_rect(s + S_PL_B, 24, g, l.ys, 24, 19)
+    mem.sixtap_v_u8_rect(s + S_PL_H, 24, g, l.ys, 24, 18)
     filt_hv(s + S_PL_J, 24, g, l.ys, 24, 18, s + S_TMP)
     se_try_sub(c, ix, iy, -2, 0)
     se_try_sub(c, ix, iy, 2, 0)
@@ -527,7 +530,7 @@ def se_cost_levels(lev: int, blocks: int) -> int:
     while b < blocks:
         i = 0
         while i < 16:
-            v = mem.read_i64(lev + 128 * b + 8 * i)
+            v = mem.read_i16(lev + 32 * b + 2 * i)
             if v != 0:
                 if v > 1 or v < -1:
                     return 100
@@ -560,12 +563,12 @@ def se_luma_inter(c: SliceEnc):
         while k < 4 * i8 + 4:
             bx = BLK_X[k]
             by = BLK_Y[k]
-            n = quant_block(src + by * 4 * l.cw + bx * 4, l.cw, s + S_PRED_Y + by * 64 + bx * 4, 16, s + S_QT_Y, f, c.qbits, 0, s + S_LEV + 128 * k, 0)
+            n = quant_block(src + by * 4 * l.cw + bx * 4, l.cw, s + S_PRED_Y + by * 64 + bx * 4, 16, s + S_QT_Y, f, c.qbits, 0, s + S_LEV + 32 * k, 0)
             mem.write_u64(s + S_NZLIST + 8 * k, n)
             count += n
             k += 1
         if count != 0:
-            cost = se_cost_levels(s + S_LEV + 512 * i8, 4)
+            cost = se_cost_levels(s + S_LEV + 128 * i8, 4)
             if cost >= 4:
                 c.cbpl = c.cbpl | (1 << i8)
                 total_cost += cost
@@ -589,18 +592,18 @@ def se_chroma_quant(c: SliceEnc, f: int, inter: bool):
         if comp == 1:
             src = c.src_v + at
             pred = s + S_PRED_V
-        lev = s + S_LEV_C + 512 * comp
+        lev = s + S_LEV_C + 128 * comp
         ac = 0
         k = 0
         while k < 4:
             off = (k >> 1) * 4
-            n = quant_block(src + off * cw + (k & 1) * 4, cw, pred + off * 8 + (k & 1) * 4, 8, s + S_QT_C, f, c.qbits_chroma, 1, lev + 128 * k, s + S_CDC + 32 * comp + 8 * k)
+            n = quant_block(src + off * cw + (k & 1) * 4, cw, pred + off * 8 + (k & 1) * 4, 8, s + S_QT_C, f, c.qbits_chroma, 1, lev + 32 * k, s + S_CDC + 32 * comp + 8 * k)
             mem.write_u64(s + S_NZLIST + 128 + 32 * comp + 8 * k, n)
             ac += n
             k += 1
         if ac != 0 and inter:
             if se_cost_levels(lev, 4) < 4:
-                se_zero(lev, 64)
+                se_zero(lev, 16)
                 se_zero(s + S_NZLIST + 128 + 32 * comp, 4)
                 ac = 0
         any_ac += ac
@@ -625,7 +628,7 @@ def se_recon_luma_inter(c: SliceEnc):
         if (c.cbpl >> (k >> 2)) & 1 == 0:
             mem.write_u64(s + S_NZLIST + 8 * k, 0)
         if mem.read_u64(s + S_NZLIST + 8 * k) != 0:
-            recon_block(s + S_LEV + 128 * k, s + S_DQ_Y, 0, 0, p, 16, d, l.ys)
+            recon_block(s + S_LEV + 32 * k, s + S_DQ_Y, 0, 0, p, 16, d, l.ys, s + S_COEF)
         else:
             mem.write_u32(d, mem.read_u32(p))
             mem.write_u32(d + l.ys, mem.read_u32(p + 16))
@@ -649,13 +652,13 @@ def se_recon_chroma(c: SliceEnc):
         else:
             dc = s + S_DC
             chroma_dc_scale(s + S_CDCLEV + 32 * comp, NORM_ADJUST[(c.qpc % 6) * 3] << (c.qpc // 6), dc)
-            lev = s + S_LEV_C + 512 * comp
+            lev = s + S_LEV_C + 128 * comp
             if c.cbpc == 1:
-                se_zero(lev, 64)
+                se_zero(lev, 16)
             k = 0
             while k < 4:
                 off = (k >> 1) * 4
-                recon_block(lev + 128 * k, s + S_DQ_C, mem.read_i64(dc + 8 * k), 1, pred + off * 8 + (k & 1) * 4, 8, dst + off * l.cs + (k & 1) * 4, l.cs)
+                recon_block(lev + 32 * k, s + S_DQ_C, mem.read_i64(dc + 8 * k), 1, pred + off * 8 + (k & 1) * 4, 8, dst + off * l.cs + (k & 1) * 4, l.cs, s + S_COEF)
                 k += 1
         comp += 1
 
@@ -723,7 +726,7 @@ def se_write_chroma(c: SliceEnc):
             gx = c.mbx * 2 + (k & 1)
             gy = c.mby * 2 + (k >> 1)
             g = gy * c.lay.mbw * 2 + gx
-            lev = s + S_LEV_C + 512 * comp + 128 * k
+            lev = s + S_LEV_C + 128 * comp + 32 * k
             if comp == 0:
                 c.nzu[g] = cavlc_block(w, lev, 1, 15, se_chroma_nc(c, c.nzu, gx, gy), cav)
             else:
@@ -789,7 +792,7 @@ def se_inter_mb(c: SliceEnc):
     if skip_ok:
         se_predict_inter(c, c.skipx, c.skipy)
         src = c.src_y + (c.mby * l.cw + c.mbx) * 16
-        if sad16(src, l.cw, s + S_PRED_Y, 16, 1000000000) < 320 * c.lambda_ + 256:
+        if sad16(src, l.cw, s + S_PRED_Y, 16) < 320 * c.lambda_ + 256:
             se_code_inter(c)
             tried_skip = True
             if c.cbpl == 0 and c.cbpc == 0:
@@ -831,7 +834,7 @@ def se_inter_mb(c: SliceEnc):
             if (c.cbpl >> (i >> 2)) & 1 != 0:
                 gx = c.mbx * 4 + BLK_X[i]
                 gy = c.mby * 4 + BLK_Y[i]
-                c.nzy[gy * l.mbw * 4 + gx] = cavlc_block(w, s + S_LEV + 128 * i, 0, 16, se_luma_nc(c, gx, gy), cav)
+                c.nzy[gy * l.mbw * 4 + gx] = cavlc_block(w, s + S_LEV + 32 * i, 0, 16, se_luma_nc(c, gx, gy), cav)
             i += 1
         se_write_chroma(c)
 
@@ -853,7 +856,7 @@ def se_intra_mb(c: SliceEnc, limit: int) -> bool:
     while mode < 4:
         if mode == 2 or (mode == 0 and top != 0) or (mode == 1 and left != 0) or (mode == 3 and left != 0 and top != 0):
             i16_pred(s + S_PRED_I, rec, l.ys, mode, left, top)
-            d = sad16(src, l.cw, s + S_PRED_I, 16, best)
+            d = sad16(src, l.cw, s + S_PRED_I, 16)
             if d < best:
                 best = d
                 c.mode16 = mode
@@ -871,7 +874,7 @@ def se_intra_mb(c: SliceEnc, limit: int) -> bool:
         if mode == 0 or (mode == 1 and left != 0) or (mode == 2 and top != 0) or (mode == 3 and left != 0 and top != 0):
             chroma_pred(s + S_PRED_I, c.rec_u + rat, l.cs, mode, left, top)
             chroma_pred(s + S_PRED_I + 64, c.rec_v + rat, l.cs, mode, left, top)
-            d = sad8(c.src_u + cat, cw, s + S_PRED_I) + sad8(c.src_v + cat, cw, s + S_PRED_I + 64)
+            d = mem.sad_u8_rect(c.src_u + cat, cw, s + S_PRED_I, 8, 8, 8) + mem.sad_u8_rect(c.src_v + cat, cw, s + S_PRED_I + 64, 8, 8, 8)
             if d < cbest:
                 cbest = d
                 c.cmode = mode
@@ -884,7 +887,7 @@ def se_intra_mb(c: SliceEnc, limit: int) -> bool:
     while k < 16:
         bx = BLK_X[k]
         by = BLK_Y[k]
-        n = quant_block(src + by * 4 * l.cw + bx * 4, l.cw, s + S_PRED_BEST + by * 64 + bx * 4, 16, s + S_QT_Y, f, c.qbits, 1, s + S_LEV + 128 * k, s + S_DC + 8 * (by * 4 + bx))
+        n = quant_block(src + by * 4 * l.cw + bx * 4, l.cw, s + S_PRED_BEST + by * 64 + bx * 4, 16, s + S_QT_Y, f, c.qbits, 1, s + S_LEV + 32 * k, s + S_DC + 8 * (by * 4 + bx))
         mem.write_u64(s + S_NZLIST + 8 * k, n)
         ac += n
         k += 1
@@ -908,13 +911,17 @@ def se_intra_mb(c: SliceEnc, limit: int) -> bool:
     se_set_mv(c, MB_INTRA, 0, 0)
     se_clear_nz(c)
     cav = s + S_CAVLC
-    cavlc_block(w, s + S_DCLEV, 0, 16, se_luma_nc(c, c.mbx * 4, c.mby * 4), cav)
+    k = 0
+    while k < 16:
+        mem.write_i16(s + S_DCLEV16 + 2 * k, mem.read_i64(s + S_DCLEV + 8 * k))
+        k += 1
+    cavlc_block(w, s + S_DCLEV16, 0, 16, se_luma_nc(c, c.mbx * 4, c.mby * 4), cav)
     if c.cbpl != 0:
         k = 0
         while k < 16:
             gx = c.mbx * 4 + BLK_X[k]
             gy = c.mby * 4 + BLK_Y[k]
-            c.nzy[gy * l.mbw * 4 + gx] = cavlc_block(w, s + S_LEV + 128 * k, 1, 15, se_luma_nc(c, gx, gy), cav)
+            c.nzy[gy * l.mbw * 4 + gx] = cavlc_block(w, s + S_LEV + 32 * k, 1, 15, se_luma_nc(c, gx, gy), cav)
             k += 1
     se_write_chroma(c)
     luma_dc_scale(s + S_DCLEV, 16 * NORM_ADJUST[(c.qp % 6) * 3], c.qp, s + S_DC)
@@ -922,30 +929,10 @@ def se_intra_mb(c: SliceEnc, limit: int) -> bool:
     while k < 16:
         bx = BLK_X[k]
         by = BLK_Y[k]
-        recon_block(s + S_LEV + 128 * k, s + S_DQ_Y, mem.read_i64(s + S_DC + 8 * (by * 4 + bx)), 1, s + S_PRED_BEST + by * 64 + bx * 4, 16, rec + by * 4 * l.ys + bx * 4, l.ys)
+        recon_block(s + S_LEV + 32 * k, s + S_DQ_Y, mem.read_i64(s + S_DC + 8 * (by * 4 + bx)), 1, s + S_PRED_BEST + by * 64 + bx * 4, 16, rec + by * 4 * l.ys + bx * 4, l.ys, s + S_COEF)
         k += 1
     se_recon_chroma(c)
     return True
-
-def sad8(a: int, sa: int, b: int) -> int:
-    """8x8 difference sum; b has stride 8."""
-    s = 0
-    y = 0
-    while y < 8:
-        p = mem.read_u64(a)
-        q = mem.read_u64(b)
-        d = ((p & 0x00FF00FF00FF00FF) | 0x0100010001000100) - (q & 0x00FF00FF00FF00FF)
-        m = ((d >> 8) & 0x0001000100010001) ^ 0x0001000100010001
-        v = ((d & 0x00FF00FF00FF00FF) ^ (m * 255)) + m
-        d = (((p >> 8) & 0x00FF00FF00FF00FF) | 0x0100010001000100) - ((q >> 8) & 0x00FF00FF00FF00FF)
-        m = ((d >> 8) & 0x0001000100010001) ^ 0x0001000100010001
-        v += ((d & 0x00FF00FF00FF00FF) ^ (m * 255)) + m
-        v = (v & 0x0000FFFF0000FFFF) + ((v >> 16) & 0x0000FFFF0000FFFF)
-        s += (v & 0xFFFFFFFF) + (v >> 32)
-        a += sa
-        b += 8
-        y += 1
-    return s
 
 # ---------------------------------------------------------------------------
 # Picture passes over the slice's rows

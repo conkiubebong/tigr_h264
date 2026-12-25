@@ -2,69 +2,24 @@
 # compensation (H.264 8.4.2.2) and intra prediction (8.3.3, 8.3.4), all on
 # raw memory.
 #
-# There is no SIMD intrinsic for 8-bit differences or 6-tap filters, so the
-# kernels pack four 16-bit lanes into one `int` (SWAR). The lane values are
-# kept in 0..32767 throughout: `+`, `-`, `*` and `<<` trap on signed
-# overflow, so no lane may reach bit 63.
+# Differences, the 6-tap filters and averages are the compiler's `mem` video
+# kernels. The centre half sample and the chroma filter have none, so they
+# pack four 16-bit lanes into one `int` (SWAR). The lane values are kept in
+# 0..32767: `+`, `-`, `*` and `<<` trap on signed overflow, so no lane may
+# reach bit 63.
 
 import mem
 
-def sad16(a: int, sa: int, b: int, sb: int, limit: int) -> int:
-    """Sum of absolute differences of two 16x16 blocks. Returns early, with a
-    value of at least limit, once the sum reaches it."""
-    s = 0
-    y = 0
-    while y < 16:
-        x = 0
-        while x < 16:
-            p = mem.read_u64(a + x)
-            q = mem.read_u64(b + x)
-            d = ((p & 0x00FF00FF00FF00FF) | 0x0100010001000100) - (q & 0x00FF00FF00FF00FF)
-            m = ((d >> 8) & 0x0001000100010001) ^ 0x0001000100010001
-            v = ((d & 0x00FF00FF00FF00FF) ^ (m * 255)) + m
-            d = (((p >> 8) & 0x00FF00FF00FF00FF) | 0x0100010001000100) - ((q >> 8) & 0x00FF00FF00FF00FF)
-            m = ((d >> 8) & 0x0001000100010001) ^ 0x0001000100010001
-            v += ((d & 0x00FF00FF00FF00FF) ^ (m * 255)) + m
-            v = (v & 0x0000FFFF0000FFFF) + ((v >> 16) & 0x0000FFFF0000FFFF)
-            s += (v & 0xFFFFFFFF) + (v >> 32)
-            x += 8
-        a += sa
-        b += sb
-        y += 1
-        if s >= limit:
-            return s
-    return s
+def sad16(a: int, sa: int, b: int, sb: int) -> int:
+    """Sum of absolute differences of two 16x16 blocks."""
+    return mem.sad_u8_rect(a, sa, b, sb, 16, 16)
 
-def sad16_avg(a: int, sa: int, b: int, c: int, sb: int, limit: int) -> int:
+def sad16_avg(a: int, sa: int, b: int, c: int, sb: int, tmp: int) -> int:
     """sad16 of the block a against the rounded average of blocks b and c
-    (the quarter-sample prediction of two planes)."""
-    s = 0
-    y = 0
-    while y < 16:
-        x = 0
-        while x < 16:
-            p = mem.read_u64(a + x)
-            q = mem.read_u64(b + x)
-            r = mem.read_u64(c + x)
-            av = (((q & 0x00FF00FF00FF00FF) + (r & 0x00FF00FF00FF00FF) + 0x0001000100010001) >> 1) & 0x00FF00FF00FF00FF
-            d = ((p & 0x00FF00FF00FF00FF) | 0x0100010001000100) - av
-            m = ((d >> 8) & 0x0001000100010001) ^ 0x0001000100010001
-            v = ((d & 0x00FF00FF00FF00FF) ^ (m * 255)) + m
-            av = ((((q >> 8) & 0x00FF00FF00FF00FF) + ((r >> 8) & 0x00FF00FF00FF00FF) + 0x0001000100010001) >> 1) & 0x00FF00FF00FF00FF
-            d = (((p >> 8) & 0x00FF00FF00FF00FF) | 0x0100010001000100) - av
-            m = ((d >> 8) & 0x0001000100010001) ^ 0x0001000100010001
-            v += ((d & 0x00FF00FF00FF00FF) ^ (m * 255)) + m
-            v = (v & 0x0000FFFF0000FFFF) + ((v >> 16) & 0x0000FFFF0000FFFF)
-            s += (v & 0xFFFFFFFF) + (v >> 32)
-            x += 8
-        a += sa
-        b += sb
-        c += sb
-        y += 1
-        if s >= limit:
-            return s
-    return s
-
+    (the quarter-sample prediction of two planes of stride sb = 24); tmp
+    holds 384 bytes."""
+    mem.avg_u8_span(tmp, b, c, 15 * sb + 16)
+    return mem.sad_u8_rect(a, sa, tmp, sb, 16, 16)
 def copy_block(dst: int, ds: int, src: int, ss: int, w: int, h: int):
     """w is a multiple of 8."""
     y = 0
@@ -72,55 +27,6 @@ def copy_block(dst: int, ds: int, src: int, ss: int, w: int, h: int):
         x = 0
         while x < w:
             mem.write_u64(dst + x, mem.read_u64(src + x))
-            x += 8
-        dst += ds
-        src += ss
-        y += 1
-
-def avg_block(dst: int, ds: int, a: int, b: int, ss: int, w: int, h: int):
-    """dst = (a + b + 1) >> 1 per sample; w is a multiple of 4."""
-    y = 0
-    while y < h:
-        x = 0
-        while x < w:
-            p = mem.read_u32(a + x)
-            q = mem.read_u32(b + x)
-            mem.write_u32(dst + x, (p | q) - (((p ^ q) >> 1) & 0x7F7F7F7F))
-            x += 4
-        dst += ds
-        a += ss
-        b += ss
-        y += 1
-
-def filt6(dst: int, ds: int, src: int, ss: int, step: int, w: int, h: int):
-    """Half-sample 6-tap filter, clip((a - 5b + 20c + 20d - 5e + f + 16) >> 5).
-    step is 1 for the horizontal and ss for the vertical filter; c is at src.
-    w is a multiple of 8."""
-    s2 = 2 * step
-    s3 = 3 * step
-    y = 0
-    while y < h:
-        x = 0
-        while x < w:
-            p = src + x
-            a = mem.read_u64(p - s2)
-            b = mem.read_u64(p - step)
-            c = mem.read_u64(p)
-            d = mem.read_u64(p + step)
-            e = mem.read_u64(p + s2)
-            f = mem.read_u64(p + s3)
-            # even samples; the lane bias 4112 keeps every lane positive
-            t = (a & 0x00FF00FF00FF00FF) + (f & 0x00FF00FF00FF00FF) + 20 * ((c & 0x00FF00FF00FF00FF) + (d & 0x00FF00FF00FF00FF)) + 0x1010101010101010 - 5 * ((b & 0x00FF00FF00FF00FF) + (e & 0x00FF00FF00FF00FF))
-            t = ((t >> 5) & 0x07FF07FF07FF07FF) + 0x3F803F803F803F80
-            t = t & (((t >> 14) & 0x0001000100010001) * 16383)
-            u = (t | ((((t + 0x0100010001000100) >> 9) & 0x0001000100010001) * 255)) & 0x00FF00FF00FF00FF
-            # odd samples
-            t = ((a >> 8) & 0x00FF00FF00FF00FF) + ((f >> 8) & 0x00FF00FF00FF00FF) + 20 * (((c >> 8) & 0x00FF00FF00FF00FF) + ((d >> 8) & 0x00FF00FF00FF00FF)) + 0x1010101010101010 - 5 * (((b >> 8) & 0x00FF00FF00FF00FF) + ((e >> 8) & 0x00FF00FF00FF00FF))
-            t = ((t >> 5) & 0x07FF07FF07FF07FF) + 0x3F803F803F803F80
-            t = t & (((t >> 14) & 0x0001000100010001) * 16383)
-            v = (t | ((((t + 0x0100010001000100) >> 9) & 0x0001000100010001) * 255)) & 0x00FF00FF00FF00FF
-            mem.write_u32(dst + x, (u & 0xFFFFFFFF) | ((v & 0xFFFFFFFF) << 8))
-            mem.write_u32(dst + x + 4, ((u >> 32) & 0xFFFFFFFF) | (((v >> 32) & 0xFFFFFFFF) << 8))
             x += 8
         dst += ds
         src += ss
@@ -222,35 +128,35 @@ def mc_luma16(dst: int, ref: int, rs: int, x: int, y: int, mvx: int, mvy: int, t
         copy_block(dst, 16, g, rs, 16, 16)
     elif fy == 0:
         if fx == 2:
-            filt6(dst, 16, g, rs, 1, 16, 16)
+            mem.sixtap_h_u8_rect(dst, 16, g, rs, 16, 16)
         else:
-            filt6(tmp, 16, g, rs, 1, 16, 16)
+            mem.sixtap_h_u8_rect(tmp, 16, g, rs, 16, 16)
             # average with G (fx 1) or with its right neighbour (fx 3)
             copy_block(tmp + 256, 16, g + (fx >> 1), rs, 16, 16)
-            avg_block(dst, 16, tmp, tmp + 256, 16, 16, 16)
+            mem.avg_u8_span(dst, tmp, tmp + 256, 256)
     elif fx == 0:
         if fy == 2:
-            filt6(dst, 16, g, rs, rs, 16, 16)
+            mem.sixtap_v_u8_rect(dst, 16, g, rs, 16, 16)
         else:
-            filt6(tmp, 16, g, rs, rs, 16, 16)
+            mem.sixtap_v_u8_rect(tmp, 16, g, rs, 16, 16)
             copy_block(tmp + 256, 16, g + (fy >> 1) * rs, rs, 16, 16)
-            avg_block(dst, 16, tmp, tmp + 256, 16, 16, 16)
+            mem.avg_u8_span(dst, tmp, tmp + 256, 256)
     elif fx == 2 or fy == 2:
         if fx == 2 and fy == 2:
             filt_hv(dst, 16, g, rs, 16, 16, tmp + 512)
         else:
             filt_hv(tmp, 16, g, rs, 16, 16, tmp + 512)
             if fx == 2:
-                filt6(tmp + 256, 16, g + (fy >> 1) * rs, rs, 1, 16, 16)
+                mem.sixtap_h_u8_rect(tmp + 256, 16, g + (fy >> 1) * rs, rs, 16, 16)
             else:
-                filt6(tmp + 256, 16, g + (fx >> 1), rs, rs, 16, 16)
-            avg_block(dst, 16, tmp, tmp + 256, 16, 16, 16)
+                mem.sixtap_v_u8_rect(tmp + 256, 16, g + (fx >> 1), rs, 16, 16)
+            mem.avg_u8_span(dst, tmp, tmp + 256, 256)
     else:
         # diagonal quarters: horizontal half sample of the nearer row and
         # vertical half sample of the nearer column
-        filt6(tmp, 16, g + (fy >> 1) * rs, rs, 1, 16, 16)
-        filt6(tmp + 256, 16, g + (fx >> 1), rs, rs, 16, 16)
-        avg_block(dst, 16, tmp, tmp + 256, 16, 16, 16)
+        mem.sixtap_h_u8_rect(tmp, 16, g + (fy >> 1) * rs, rs, 16, 16)
+        mem.sixtap_v_u8_rect(tmp + 256, 16, g + (fx >> 1), rs, 16, 16)
+        mem.avg_u8_span(dst, tmp, tmp + 256, 256)
 
 def mc_chroma(dst: int, ref: int, rs: int, x: int, y: int, mvx: int, mvy: int):
     """8x8 chroma prediction for the chroma block at (x, y); dst has stride

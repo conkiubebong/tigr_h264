@@ -1,6 +1,6 @@
 # tigr_h264
 
-Parse H.264 bitstreams and decode video frames, written in Tigr with no external Tigr packages. The decoder handles a [subset of H.264](h264/docs/supported-streams.md) (CAVLC, progressive, I and P slices) and reports what it cannot decode. The bitstream test runs on Windows x64 and Linux x64.
+Parse H.264 bitstreams and decode video frames, written in Tigr with no external Tigr packages. The decoder handles a [subset of H.264](h264/docs/supported-streams.md) (CAVLC, progressive, I and P slices) and reports what it cannot decode. The bitstream test runs on Windows x64 and Linux x64. A live [encoder](h264/docs/encoding.md) (Constrained Baseline, Windows x64) needs a compiler with the `mem` video kernels, which DaoMai 0.2.46 as released does not have.
 
 ## Install
 
@@ -48,6 +48,8 @@ main()
 | `h264_info`, `h264_params` | stream inspection, SPS, PPS and slice headers | [Stream inspection](h264/docs/inspection.md) |
 | `h264_decoder`, `h264_state` | decoder and its state | [Decoding](h264/docs/decoding.md) |
 | `h264_output` | decoded planes, RGB conversion, PGM and PPM | [Decoding](h264/docs/decoding.md#reading-a-picture) |
+| `h264_encoder` | live encoder: YUV420P in, Annex B out (needs the video kernels) | [Live encoding](h264/docs/encoding.md) |
+| `h264_encoder_workers` | the same with slices in worker processes | [Live encoding](h264/docs/encoding.md#several-processes) |
 | `h264_cavlc`, `h264_deblock`, `h264_inter`, `h264_mb`, `h264_recon`, `h264_tables` | lower-level codec routines and tables | [Codec building blocks](h264/docs/building-blocks.md) |
 
 Full index: [h264/docs/README.md](h264/docs/README.md). Licence: [MIT](h264/LICENSE-MIT) or [Apache-2.0](h264/LICENSE-APACHE).

@@ -2,7 +2,7 @@
 
 Generated from the current .tg source tree for **tigr_h264**.
 
-- Distribution/import identifiers: `h264, h264_bits, h264_bitwriter, h264_cavlc, h264_deblock, h264_decoder, h264_info, h264_inter, h264_mb, h264_output, h264_params, h264_recon, h264_state, h264_tables`
+- Distribution/import identifiers: `h264, h264_bits, h264_bitwriter, h264_cavlc, h264_deblock, h264_decoder, h264_info, h264_inter, h264_mb, h264_output, h264_params, h264_recon, h264_state, h264_tables, h264_encoder, h264_encoder_workers`
 
 ## Capabilities
 
@@ -12,6 +12,7 @@ Install with `daomai install tigr_h264`. Imports: [`h264_bits` and 12 other entr
 | --- | --- | --- |
 | Read RBSP bits, decode Exp-Golomb codes and split Annex B NAL units | `BitReader`, `br_u`, `br_ue`, `annexb_split` from `h264_bits` | `h264/bitstream/reader.tg` |
 | Write escaped NAL units and inspect SPS, PPS and video metadata | `bw_emit_nal`, `parse_sps`, `parse_pps`, `h264_scan_stream` | `h264/bitstream/writer.tg`, `h264/bitstream/parameters.tg`, `h264/bitstream/inspection.tg` |
+| Encode YUV420P pictures to Constrained Baseline, optionally in worker processes (compiler with `mem` video kernels; written from ITU-T H.264, no third-party encoder code) | `H264Encoder`, `h264enc_encode`, `H264Pool` from `h264_encoder`, `h264_encoder_workers` | `h264/encode/` |
 | Decode NAL units and export planar I420 or RGB frames | `H264Decoder`, `h264_decode_nal`, `h264_frame_i420`, `h264_frame_rgb` | `h264/decode/state.tg`, `h264/decode/decoder.tg`, `h264/decode/output.tg` |
 
 The bitstream fixture runs on Windows x64 and Linux x64. The frame decoder supports a subset of H.264 and reports unsupported bitstream features. It handles decode-order output without B-slice reordering. The writer emits syntax and NAL units.
@@ -32,6 +33,17 @@ Paths are relative to the repository root.
 - `h264/decode/output.tg`
 - `h264/decode/reconstruction.tg`
 - `h264/decode/state.tg`
+- `h264/encode/bits.tg`
+- `h264/encode/encoder.tg`
+- `h264/encode/headers.tg`
+- `h264/encode/loopfilter.tg`
+- `h264/encode/pixels.tg`
+- `h264/encode/residual.tg`
+- `h264/encode/session.tg`
+- `h264/encode/slice.tg`
+- `h264/encode/workers_windows.tg`
+- `h264_encoder.tg`
+- `h264_encoder_workers.tg`
 - `h264/entropy/cavlc.tg`
 - `h264/entropy/tables.tg`
 - `h264_bits.tg`
@@ -194,6 +206,8 @@ Each public entry file `<name>.tg` is at the repository root and at the root of 
 | `h264_cavlc` | `h264/entropy/cavlc.tg` |
 | `h264_deblock` | `h264/decode/deblock.tg` |
 | `h264_decoder` | `h264/decode/decoder.tg` |
+| `h264_encoder` | `h264/encode/encoder.tg` |
+| `h264_encoder_workers` | `h264/encode/workers_windows.tg` |
 | `h264_info` | `h264/bitstream/inspection.tg` |
 | `h264_inter` | `h264/decode/inter_prediction.tg` |
 | `h264_mb` | `h264/decode/macroblock.tg` |

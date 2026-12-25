@@ -20,7 +20,7 @@ foreach ($size in @(@('720p', 1280, 720, 4000000), @('1080p', 1920, 1080, 800000
     $label, $w, $h, $rate = $size
     $sources = @(
         @('testsrc2', "testsrc2=size=${w}x${h}:rate=30", 'null'),
-        @('mandelbrot+noise', "mandelbrot=size=${w}x${h}:rate=30", 'noise=alls=6:allf=t')
+        @('mandelbrot+noise', "mandelbrot=size=${w}x${h}:rate=30", 'noise=alls=6:allf=t:all_seed=1')
     )
     foreach ($source in $sources) {
         $name, $src, $filter = $source

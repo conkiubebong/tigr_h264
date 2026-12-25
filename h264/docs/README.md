@@ -3,6 +3,7 @@
 | Page | Read it to |
 | --- | --- |
 | [Decoding](decoding.md) | decode NAL units and export I420 or RGB frames |
+| [Live encoding](encoding.md) | encode YUV420P to H.264, in one or several processes |
 | [Supported streams and errors](supported-streams.md) | check what the decoder accepts and find out why it refused a stream |
 | [Stream inspection](inspection.md) | report profile, size and slice types without decoding; parse SPS and PPS |
 | [Bitstream reading and writing](bitstream.md) | read RBSP bits, split Annex B, write NAL units |

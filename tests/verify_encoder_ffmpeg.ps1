@@ -20,9 +20,10 @@ $cases = @(
     @('noise30', 192, 128, 'nullsrc=size=192x128:rate=30,geq=random(1)*255:random(2)*255:random(3)*255', 10, '--qp 30 --slices 8'),
     @('pan',     352, 288, 'testsrc2=size=704x576:rate=30,crop=352:288:n*7:n*3', 40, '--qp 28 --slices 4'),
     @('fastpan', 256, 144, 'mandelbrot=size=1024x576:rate=30,crop=256:144:n*29:n*13', 24, '--qp 24'),
-    @('life',    320, 240, 'life=size=320x240:rate=30:mold=10:ratio=0.1:death_color=#C83232:life_color=#00ff00', 40, '--bitrate 400000 --idr-every 11'),
+    @('life',    320, 240, 'life=size=320x240:rate=30:seed=1:mold=10:ratio=0.1:death_color=#C83232:life_color=#00ff00', 40, '--bitrate 400000 --idr-every 11'),
     @('tiny',    16, 16, 'testsrc2=size=16x16:rate=30', 20, '--qp 20'),
-    @('narrow',  18, 130, 'testsrc2=size=18x130:rate=30', 20, '--qp 22 --slices 3')
+    @('narrow',  18, 130, 'testsrc2=size=18x130:rate=30', 20, '--qp 22 --slices 3'),
+    @('workers', 640, 360, 'testsrc2=size=640x360:rate=30', 40, '--bitrate 1500000 --slices 8 --procs 4 --idr-every 13')
 )
 $failed = 0
 foreach ($c in $cases) {
