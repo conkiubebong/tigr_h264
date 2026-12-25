@@ -1,0 +1,370 @@
+# Live H.264 encoder: Constrained Baseline, I and P pictures, CAVLC, in-loop
+# deblocking, one picture in and one access unit out with no delay.
+#
+# A picture goes through h264enc_begin (copy the source into the session
+# block, choose picture type and QP), one h264enc_run_slice per slice and
+# h264enc_end (join the NAL units, update the rate control).
+# h264enc_encode does all three; h264_encoder_workers spreads the middle step
+# over processes.
+
+import math
+import mem
+from h264.encode.bits import EncBits, eb_reset, eb_emit_nal
+from h264.encode.headers import enc_level_idc, enc_sps_rbsp, enc_pps_rbsp
+from h264.encode.session import Layout, layout_init, SESSION_MAGIC, H_MAGIC, H_WIDTH, H_HEIGHT, H_SLICES, H_IDR, H_QP, H_FRAME_NUM, H_IDR_ID, H_CUR, H_SEARCH, H_SEQ, H_SLICE_LEN, H_SLICE_INTRA
+from h264.encode.slice import SliceEnc, se_attach, se_release, se_encode_slice
+
+class H264EncConfig:
+    width: int              # even, at least 16
+    height: int
+    fps_num: int
+    fps_den: int
+    bitrate: int            # target, bits per second
+    gop: int                # pictures from one IDR to the next; 0: only on request
+    slices: int             # horizontal bands, each a slice of its own
+    fixed_qp: int           # -1: rate control, else this QP for every picture
+    qp_min: int
+    qp_max: int
+    search: int             # largest number of motion search steps per block
+
+    def __init__(self) -> None:
+        self.width = 1280
+        self.height = 720
+        self.fps_num = 30
+        self.fps_den = 1
+        self.bitrate = 4000000
+        self.gop = 60
+        self.slices = 1
+        self.fixed_qp = -1
+        self.qp_min = 16
+        self.qp_max = 48
+        self.search = 32
+
+class H264Encoder:
+    cfg: H264EncConfig
+    lay: Layout
+    base: int               # session block
+    owned: int              # 1: base came from mem.alloc
+    slicer: SliceEnc
+    head: EncBits           # parameter sets
+    headbuf: int
+    level: int
+    force: int
+    since_idr: int
+    idr_count: int
+    frame_num: int
+    seq: int
+    # statistics of the last picture
+    last_qp: int
+    last_idr: int
+    last_bytes: int
+    last_intra: int
+    # rate control
+    frame_bits: float       # budget of one picture
+    excess: float           # bits produced beyond the budget so far
+    cx_p: float             # bits * 2^(qp / 6) of recent P pictures
+    cx_i: float
+    qp_p: int
+
+    def __init__(self) -> None:
+        self.cfg = H264EncConfig()
+        self.lay = Layout()
+        self.base = 0
+        self.owned = 0
+        self.slicer = SliceEnc()
+        self.head = EncBits()
+        self.headbuf = 0
+        self.level = 30
+        self.force = 0
+        self.since_idr = 0
+        self.idr_count = 0
+        self.frame_num = 0
+        self.seq = 0
+        self.last_qp = 0
+        self.last_idr = 0
+        self.last_bytes = 0
+        self.last_intra = 0
+        self.frame_bits = 0.0
+        self.excess = 0.0
+        self.cx_p = 0.0
+        self.cx_i = 0.0
+        self.qp_p = 30
+
+def h264enc_check(cfg: H264EncConfig) -> str:
+    """"" if the configuration can be encoded, else the reason."""
+    if cfg.width < 16 or cfg.height < 16 or cfg.width > 4096 or cfg.height > 4096:
+        return "width and height must be in 16..4096"
+    if cfg.width % 2 != 0 or cfg.height % 2 != 0:
+        return "width and height must be even (4:2:0)"
+    if cfg.fps_num <= 0 or cfg.fps_den <= 0:
+        return "frame rate must be positive"
+    if cfg.fixed_qp < 0 and cfg.bitrate <= 0:
+        return "bitrate must be positive"
+    if cfg.fixed_qp > 51 or cfg.qp_min < 0 or cfg.qp_max > 51 or cfg.qp_min > cfg.qp_max:
+        return "QP must be in 0..51"
+    return ""
+
+def h264enc_session_bytes(cfg: H264EncConfig) -> int:
+    l = Layout()
+    layout_init(l, cfg.width, cfg.height, cfg.slices)
+    return l.total
+
+def h264enc_open(e: H264Encoder, cfg: H264EncConfig) -> bool:
+    """Prepare an encoder with a private session block. False: the
+    configuration is invalid (h264enc_check names the reason)."""
+    if h264enc_check(cfg) != "":
+        return False
+    h264enc_open_at(e, cfg, mem.alloc(h264enc_session_bytes(cfg)))
+    e.owned = 1
+    return True
+
+def h264enc_open_at(e: H264Encoder, cfg: H264EncConfig, base: int):
+    """As h264enc_open over h264enc_session_bytes(cfg) bytes of zeroed memory
+    supplied by the caller, who keeps ownership. cfg must have passed
+    h264enc_check."""
+    e.cfg.width = cfg.width
+    e.cfg.height = cfg.height
+    e.cfg.fps_num = cfg.fps_num
+    e.cfg.fps_den = cfg.fps_den
+    e.cfg.bitrate = cfg.bitrate
+    e.cfg.gop = cfg.gop
+    e.cfg.slices = cfg.slices
+    e.cfg.fixed_qp = cfg.fixed_qp
+    e.cfg.qp_min = cfg.qp_min
+    e.cfg.qp_max = cfg.qp_max
+    e.cfg.search = cfg.search
+    e.base = base
+    e.owned = 0
+    layout_init(e.lay, cfg.width, cfg.height, cfg.slices)
+    mem.write_u64(base + H_WIDTH, cfg.width)
+    mem.write_u64(base + H_HEIGHT, cfg.height)
+    mem.write_u64(base + H_SLICES, e.lay.slices)
+    mem.write_u64(base + H_SEARCH, cfg.search)
+    mem.write_u64(base + H_MAGIC, SESSION_MAGIC)
+    se_attach(e.slicer, base)
+    e.headbuf = mem.alloc(512)
+    e.head.base = e.headbuf
+    e.head.cap = 512
+    e.level = enc_level_idc(e.lay.mbw, e.lay.mbh, cfg.fps_num, cfg.fps_den, cfg.bitrate)
+    e.force = 0
+    e.since_idr = 0
+    e.idr_count = 0
+    e.frame_num = 0
+    e.seq = 0
+    e.frame_bits = float(cfg.bitrate) * float(cfg.fps_den) / float(cfg.fps_num)
+    e.excess = 0.0
+    e.cx_p = 0.0
+    e.cx_i = 0.0
+    # first guess from the bits available per sample
+    bpp = e.frame_bits / float(cfg.width * cfg.height)
+    qp = 30
+    if bpp > 0.0:
+        qp = int(31.0 - 6.0 * math.log(bpp / 0.1) / math.log(2.0))
+    e.qp_p = clamp_qp(cfg, qp)
+
+def h264enc_close(e: H264Encoder):
+    if e.base == 0:
+        return
+    se_release(e.slicer)
+    mem.free(e.headbuf)
+    if e.owned != 0:
+        mem.free(e.base)
+    e.base = 0
+
+def h264enc_force_keyframe(e: H264Encoder):
+    """Make the next picture an IDR picture, preceded by SPS and PPS."""
+    e.force = 1
+
+def h264enc_set_bitrate(e: H264Encoder, bitrate: int):
+    """Change the target bitrate from the next picture on."""
+    if bitrate > 0:
+        e.cfg.bitrate = bitrate
+        e.frame_bits = float(bitrate) * float(e.cfg.fps_den) / float(e.cfg.fps_num)
+
+def h264enc_max_bytes(e: H264Encoder) -> int:
+    """Output capacity that every access unit fits in."""
+    return e.lay.slices * e.lay.out_step + 512
+
+def clamp_qp(cfg: H264EncConfig, qp: int) -> int:
+    if qp < cfg.qp_min:
+        return cfg.qp_min
+    if qp > cfg.qp_max:
+        return cfg.qp_max
+    return qp
+
+def qp_for(cx: float, bits: float) -> int:
+    """QP at which a picture of complexity cx takes about `bits` bits."""
+    return int(6.0 * math.log(cx / bits) / math.log(2.0) + 0.5)
+
+def pick_qp(e: H264Encoder, idr: int) -> int:
+    cfg = e.cfg
+    if cfg.fixed_qp >= 0:
+        return cfg.fixed_qp
+    if idr != 0:
+        if e.cx_i == 0.0:
+            return clamp_qp(cfg, e.qp_p)
+        # as sharp as the P pictures around it, within a few pictures' budget
+        floor = qp_for(e.cx_i, 6.0 * e.frame_bits)
+        qp = e.qp_p - 1
+        if qp < floor:
+            qp = floor
+        return clamp_qp(cfg, qp)
+    if e.cx_p == 0.0:
+        return clamp_qp(cfg, e.qp_p + 1)
+    # pay the excess back over about one second
+    want = e.frame_bits - e.excess * float(cfg.fps_den) / float(cfg.fps_num)
+    if want < 0.3 * e.frame_bits:
+        want = 0.3 * e.frame_bits
+    if want > 2.0 * e.frame_bits:
+        want = 2.0 * e.frame_bits
+    qp = qp_for(e.cx_p, want)
+    if qp > e.qp_p + 3:
+        qp = e.qp_p + 3
+    if qp < e.qp_p - 2:
+        qp = e.qp_p - 2
+    return clamp_qp(cfg, qp)
+
+def copy_source(dst: int, dw: int, dh: int, src: int, stride: int, w: int, h: int):
+    """Copy a w x h plane into a dw x dh one, repeating the last column and
+    row."""
+    y = 0
+    while y < h:
+        p = dst + y * dw
+        mem.copy(p, src + y * stride, w)
+        x = w
+        while x < dw:
+            mem.write_u8(p + x, mem.read_u8(p + w - 1))
+            x += 1
+        y += 1
+    while y < dh:
+        mem.copy(dst + y * dw, dst + (h - 1) * dw, dw)
+        y += 1
+
+def h264enc_begin(e: H264Encoder, y: int, y_stride: int, u: int, u_stride: int, v: int, v_stride: int):
+    """Take the source picture (YUV420P at the given addresses; it is copied)
+    and write the picture parameters into the session header."""
+    b = e.base
+    l = e.lay
+    cfg = e.cfg
+    copy_source(b + l.src_y, l.cw, l.ch, y, y_stride, cfg.width, cfg.height)
+    copy_source(b + l.src_u, l.cw // 2, l.ch // 2, u, u_stride, cfg.width // 2, cfg.height // 2)
+    copy_source(b + l.src_v, l.cw // 2, l.ch // 2, v, v_stride, cfg.width // 2, cfg.height // 2)
+    idr = 0
+    if e.seq == 0 or e.force != 0 or (cfg.gop > 0 and e.since_idr >= cfg.gop):
+        idr = 1
+    if idr != 0:
+        e.force = 0
+        e.since_idr = 0
+        e.frame_num = 0
+        e.idr_count += 1
+    qp = pick_qp(e, idr)
+    e.last_qp = qp
+    e.last_idr = idr
+    mem.write_u64(b + H_IDR, idr)
+    mem.write_u64(b + H_QP, qp)
+    mem.write_u64(b + H_FRAME_NUM, e.frame_num)
+    mem.write_u64(b + H_IDR_ID, e.idr_count & 1)
+    mem.write_u64(b + H_CUR, e.seq & 1)
+    mem.write_u64(b + H_SEQ, e.seq)
+
+def h264enc_run_slice(e: H264Encoder, s: int):
+    se_encode_slice(e.slicer, s)
+
+def h264enc_end(e: H264Encoder, out: int, cap: int) -> int:
+    """Write the access unit (Annex B) to out once every slice has been run.
+    Returns its length, or -1 if a buffer was too small; the next picture is
+    then an IDR picture."""
+    b = e.base
+    l = e.lay
+    cfg = e.cfg
+    n = 0
+    ok = True
+    if e.last_idr != 0:
+        w = e.head
+        eb_reset(w)
+        enc_sps_rbsp(w, cfg.width, cfg.height, cfg.fps_num, cfg.fps_den, e.level)
+        k = eb_emit_nal(w, out, cap, 3, 7)
+        if k < 0:
+            ok = False
+        else:
+            n = k
+            eb_reset(w)
+            enc_pps_rbsp(w)
+            k = eb_emit_nal(w, out + n, cap - n, 3, 8)
+            if k < 0:
+                ok = False
+            else:
+                n += k
+    intra = 0
+    s = 0
+    while s < l.slices:
+        k = mem.read_i64(b + H_SLICE_LEN + 8 * s)
+        intra += mem.read_u64(b + H_SLICE_INTRA + 8 * s)
+        if k < 0 or n + k > cap:
+            ok = False
+        if ok:
+            mem.copy(out + n, b + l.out + s * l.out_step, k)
+            n += k
+        s += 1
+    e.seq += 1
+    e.since_idr += 1
+    e.frame_num = (e.frame_num + 1) & 255
+    if not ok:
+        e.force = 1
+        return -1
+    e.last_bytes = n
+    e.last_intra = intra
+    rc_update(e, 8 * n)
+    return n
+
+def rc_update(e: H264Encoder, bits: int):
+    cx = float(bits) * 2.0 ** (float(e.last_qp) / 6.0)
+    if e.last_idr != 0:
+        e.cx_i = cx
+    else:
+        e.qp_p = e.last_qp
+        if e.cx_p == 0.0:
+            e.cx_p = cx
+        else:
+            e.cx_p = 0.5 * e.cx_p + 0.5 * cx
+    e.excess = e.excess + float(bits) - e.frame_bits
+    limit = e.frame_bits * float(e.cfg.fps_num) / float(e.cfg.fps_den)
+    if e.excess > limit:
+        e.excess = limit
+    if e.excess < -0.5 * limit:
+        e.excess = -0.5 * limit
+
+def h264enc_encode(e: H264Encoder, y: int, y_stride: int, u: int, u_stride: int, v: int, v_stride: int, out: int, cap: int) -> int:
+    """Encode one picture in this process; see h264enc_end for the result."""
+    h264enc_begin(e, y, y_stride, u, u_stride, v, v_stride)
+    s = 0
+    while s < e.lay.slices:
+        se_encode_slice(e.slicer, s)
+        s += 1
+    return h264enc_end(e, out, cap)
+
+def h264enc_recon_i420(e: H264Encoder, dst: int):
+    """Copy the reconstruction of the last picture, cropped, as contiguous
+    I420 (width * height * 3 / 2 bytes). It equals what a decoder outputs."""
+    l = e.lay
+    cur = (e.seq - 1) & 1
+    w = e.cfg.width
+    h = e.cfg.height
+    p = e.base + l.rec_y + cur * l.rec_step
+    y = 0
+    while y < h:
+        mem.copy(dst, p + y * l.ys, w)
+        dst += w
+        y += 1
+    p = e.base + l.rec_u + cur * l.rec_step
+    y = 0
+    while y < h // 2:
+        mem.copy(dst, p + y * l.cs, w // 2)
+        dst += w // 2
+        y += 1
+    p = e.base + l.rec_v + cur * l.rec_step
+    y = 0
+    while y < h // 2:
+        mem.copy(dst, p + y * l.cs, w // 2)
+        dst += w // 2
+        y += 1

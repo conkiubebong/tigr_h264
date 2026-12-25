@@ -1,0 +1,177 @@
+# Encode a raw YUV420P file and time it.
+#     h264_encode IN.yuv WIDTH HEIGHT OUT.h264 [options]
+# Options: --bitrate BPS  --qp N  --fps N  --gop N  --slices N
+#          --procs N (processes including this one; Windows)
+#          --idr-every N (request a keyframe)  --recon FILE
+# The report gives encode time (source in memory to access unit in memory;
+# file reading and writing excluded) and the PSNR of the reconstruction.
+
+import sys
+import time
+import math
+import mem
+from h264_encoder import H264EncConfig, H264Encoder, h264enc_open, h264enc_close, h264enc_check, h264enc_force_keyframe, h264enc_max_bytes, h264enc_encode, h264enc_recon_i420
+from h264_encoder_workers import H264Pool, h264pool_open, h264pool_encode, h264pool_close, h264pool_worker_main
+
+@extern("C", dll="kernel32.dll")
+def CreateFileW(name: list[u16], access: u32, share: u32, security: int, disposition: u32, flags: u32, template: int) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def ReadFile(file: int, buffer: list[u8], count: u32, read_count: list[u32], overlapped: int) -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def WriteFile(h: int, buf: list[u8], n: u32, written: list[u32], ov: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def CloseHandle(h: int) -> i32:
+    pass
+
+def read_exact(f: int, addr: int, n: int) -> bool:
+    got: list[u32] = [u32(0)]
+    while n > 0:
+        if int(ReadFile(f, addr, u32(n), got, 0)) == 0 or int(got[0]) == 0:
+            return False
+        addr += int(got[0])
+        n -= int(got[0])
+    return True
+
+def write_all(f: int, addr: int, n: int):
+    done: list[u32] = [u32(0)]
+    WriteFile(f, addr, u32(n), done, 0)
+
+def open_read(path: str) -> int:
+    w: list[u16] = path.encode_utf16z()
+    return CreateFileW(w, u32(2147483648), u32(1), 0, u32(3), u32(128), 0)
+
+def open_write(path: str) -> int:
+    w: list[u16] = path.encode_utf16z()
+    return CreateFileW(w, u32(1073741824), u32(0), 0, u32(2), u32(128), 0)
+
+def sse(a: int, b: int, n: int) -> int:
+    s = 0
+    i = 0
+    while i < n:
+        d = mem.read_u8(a + i) - mem.read_u8(b + i)
+        s += d * d
+        i += 1
+    return s
+
+def psnr(sq: int, samples: int) -> float:
+    if sq == 0:
+        return 99.0
+    return 10.0 * math.log(65025.0 * float(samples) / float(sq)) / math.log(10.0)
+
+def main():
+    if h264pool_worker_main():
+        return
+    args = sys.argv
+    if len(args) < 5:
+        print("usage: h264_encode IN.yuv WIDTH HEIGHT OUT.h264 [--bitrate BPS] [--qp N] [--fps N] [--gop N] [--slices N] [--procs N] [--idr-every N] [--recon FILE]")
+        return
+    cfg = H264EncConfig()
+    cfg.width = int(args[2])
+    cfg.height = int(args[3])
+    idr_every = 0
+    procs = 1
+    recon_path = ""
+    i = 5
+    while i + 1 < len(args):
+        k = args[i]
+        v = args[i + 1]
+        if k == "--bitrate":
+            cfg.bitrate = int(v)
+        elif k == "--qp":
+            cfg.fixed_qp = int(v)
+        elif k == "--fps":
+            cfg.fps_num = int(v)
+        elif k == "--gop":
+            cfg.gop = int(v)
+        elif k == "--slices":
+            cfg.slices = int(v)
+        elif k == "--procs":
+            procs = int(v)
+        elif k == "--idr-every":
+            idr_every = int(v)
+        elif k == "--recon":
+            recon_path = v
+        else:
+            print("unknown option " + k)
+            return
+        i += 2
+    pool = H264Pool()
+    if procs > 1:
+        if not h264pool_open(pool, cfg, procs):
+            print("cannot start the workers: " + h264enc_check(cfg))
+            return
+    enc = pool.enc
+    if procs <= 1:
+        if not h264enc_open(enc, cfg):
+            print("bad configuration: " + h264enc_check(cfg))
+            return
+    w = cfg.width
+    h = cfg.height
+    luma = w * h
+    size = luma * 3 // 2
+    src = mem.alloc(size)
+    rec = mem.alloc(size)
+    cap = h264enc_max_bytes(enc)
+    out = mem.alloc(cap)
+    fin = open_read(args[1])
+    fout = open_write(args[4])
+    if fin == -1 or fout == -1:
+        print("cannot open the files")
+        return
+    frec = -1
+    if recon_path != "":
+        frec = open_write(recon_path)
+    frames = 0
+    spent = 0.0
+    bytes = 0
+    qps = 0
+    idrs = 0
+    sq_y = 0
+    sq_u = 0
+    sq_v = 0
+    while read_exact(fin, src, size):
+        if idr_every > 0 and frames > 0 and frames % idr_every == 0:
+            h264enc_force_keyframe(enc)
+        t0 = time.monotonic()
+        n = 0
+        if procs > 1:
+            n = h264pool_encode(pool, src, w, src + luma, w // 2, src + luma + luma // 4, w // 2, out, cap)
+        else:
+            n = h264enc_encode(enc, src, w, src + luma, w // 2, src + luma + luma // 4, w // 2, out, cap)
+        spent = spent + (time.monotonic() - t0)
+        if n < 0:
+            print("encode failed at picture " + str(frames))
+            return
+        write_all(fout, out, n)
+        h264enc_recon_i420(enc, rec)
+        if frec != -1:
+            write_all(frec, rec, size)
+        sq_y += sse(src, rec, luma)
+        sq_u += sse(src + luma, rec + luma, luma // 4)
+        sq_v += sse(src + luma + luma // 4, rec + luma + luma // 4, luma // 4)
+        bytes += n
+        qps += enc.last_qp
+        idrs += enc.last_idr
+        frames += 1
+    CloseHandle(fin)
+    CloseHandle(fout)
+    if frec != -1:
+        CloseHandle(frec)
+    if procs > 1:
+        h264pool_close(pool)
+    else:
+        h264enc_close(enc)
+    if frames == 0:
+        print("no complete picture in the input")
+        return
+    kbps = float(bytes) * 8.0 * float(cfg.fps_num) / float(cfg.fps_den) / float(frames) / 1000.0
+    print(str(w) + "x" + str(h) + " frames=" + str(frames) + " idr=" + str(idrs) + " fps=" + str(float(frames) / spent) + " ms/frame=" + str(spent * 1000.0 / float(frames)) + " kbps=" + str(kbps) + " avgQP=" + str(float(qps) / float(frames)))
+    print("PSNR Y=" + str(psnr(sq_y, luma * frames)) + " U=" + str(psnr(sq_u, luma // 4 * frames)) + " V=" + str(psnr(sq_v, luma // 4 * frames)))
+
+main()

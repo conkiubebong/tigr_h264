@@ -1,0 +1,3 @@
+# Public import h264_encoder_workers: slices encoded by worker processes
+# (Windows x64).
+from h264.encode.workers_windows import H264Pool, h264pool_open, h264pool_encode, h264pool_close, h264pool_worker_main

@@ -1,0 +1,121 @@
+# The session block: every byte that the processes encoding one stream share.
+# It holds a header of i64 words, the source picture, two reconstructed
+# pictures with borders, two motion vector fields and one output area per
+# slice. Its layout follows from width, height and the slice count alone, so
+# a worker only needs the block's address.
+
+import mem
+
+SESSION_MAGIC: int = 0x31434E4534363248     # "H264ENC1"
+MAX_SLICES: int = 64
+PAD: int = 32                               # border of a reconstructed plane
+
+# header word offsets in bytes
+H_MAGIC: int = 0
+H_WIDTH: int = 8
+H_HEIGHT: int = 16
+H_SLICES: int = 24
+H_IDR: int = 32
+H_QP: int = 40
+H_FRAME_NUM: int = 48
+H_IDR_ID: int = 56
+H_CUR: int = 64             # which reconstructed picture is being written
+H_QUIT: int = 72
+H_SEARCH: int = 80
+H_SEQ: int = 88             # pictures started
+H_PARENT: int = 96          # process id of the owner of a shared session
+H_SLICE_LEN: int = 128      # MAX_SLICES words: NAL bytes of each slice, -1 on overflow
+H_SLICE_INTRA: int = 640    # MAX_SLICES words: intra macroblocks of each slice
+HEADER_BYTES: int = 1152
+
+SLICE_BYTES_PER_MB: int = 1600
+
+class Layout:
+    width: int
+    height: int
+    mbw: int
+    mbh: int
+    slices: int
+    cw: int                 # coded luma width, also the source luma stride
+    ch: int
+    src_y: int              # offsets from the start of the block
+    src_u: int
+    src_v: int
+    ys: int                 # stride of a reconstructed luma plane
+    cs: int                 # stride of a reconstructed chroma plane
+    rec_y: int              # offset of sample (0, 0) of picture 0
+    rec_u: int
+    rec_v: int
+    rec_step: int           # distance from picture 0 to picture 1
+    mv: int                 # offset of motion field 0
+    mv_step: int
+    out: int                # offset of the output area of slice 0
+    out_step: int
+    total: int
+
+    def __init__(self) -> None:
+        self.width = 0
+        self.height = 0
+        self.mbw = 0
+        self.mbh = 0
+        self.slices = 1
+        self.cw = 0
+        self.ch = 0
+        self.src_y = 0
+        self.src_u = 0
+        self.src_v = 0
+        self.ys = 0
+        self.cs = 0
+        self.rec_y = 0
+        self.rec_u = 0
+        self.rec_v = 0
+        self.rec_step = 0
+        self.mv = 0
+        self.mv_step = 0
+        self.out = 0
+        self.out_step = 0
+        self.total = 0
+
+def layout_init(l: Layout, width: int, height: int, slices: int):
+    l.width = width
+    l.height = height
+    l.mbw = (width + 15) // 16
+    l.mbh = (height + 15) // 16
+    n = slices
+    if n > l.mbh:
+        n = l.mbh
+    if n > MAX_SLICES:
+        n = MAX_SLICES
+    if n < 1:
+        n = 1
+    l.slices = n
+    l.cw = l.mbw * 16
+    l.ch = l.mbh * 16
+    luma = l.cw * l.ch
+    at = HEADER_BYTES
+    l.src_y = at
+    at += luma
+    l.src_u = at
+    at += luma // 4
+    l.src_v = at
+    at += luma // 4 + 64
+    l.ys = l.cw + 2 * PAD
+    l.cs = l.cw // 2 + 2 * PAD
+    yb = l.ys * (l.ch + 2 * PAD)
+    cb = l.cs * (l.ch // 2 + 2 * PAD)
+    l.rec_y = at + PAD * l.ys + PAD
+    l.rec_u = at + yb + PAD * l.cs + PAD
+    l.rec_v = at + yb + cb + PAD * l.cs + PAD
+    l.rec_step = yb + 2 * cb + 64
+    at += 2 * l.rec_step
+    l.mv = at
+    l.mv_step = l.mbw * l.mbh * 8
+    at += 2 * l.mv_step
+    l.out = at
+    rows = (l.mbh + n - 1) // n
+    l.out_step = rows * l.mbw * SLICE_BYTES_PER_MB + 4096
+    at += n * l.out_step
+    l.total = at
+
+def slice_first_row(l: Layout, s: int) -> int:
+    return s * l.mbh // l.slices

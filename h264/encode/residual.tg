@@ -1,0 +1,435 @@
+# Residual coding: forward transform and quantisation, the decoder's scaling
+# and inverse transform (H.264 8.5, so that the reconstruction is exact), and
+# CAVLC (9.2). A coefficient block is 16 consecutive i64 words in raster
+# order.
+
+import mem
+from h264_tables import CT0_LEN, CT0_CODE, CT1_LEN, CT1_CODE, CT2_LEN, CT2_CODE, CTC_LEN, CTC_CODE, TZ_OFF, TZ_LEN, TZ_CODE, TZC_OFF, TZC_LEN, TZC_CODE, RUN_OFF, RUN_LEN, RUN_CODE, ZIGZAG4
+from h264.encode.bits import EncBits, eb_u
+
+LEVEL_LIMIT: int = 2000      # keeps every level within Baseline escape codes
+
+def quant_block(src: int, ss: int, pred: int, ps: int, qt: int, f: int, qbits: int, first: int, lev: int, dc_out: int) -> int:
+    """Transform the 4x4 residual src - pred and quantise it into lev. qt is
+    the table of 16 forward multipliers. first = 1 leaves the DC coefficient
+    out (lev[0] = 0) and stores it unquantised at dc_out. Returns the number
+    of non-zero levels."""
+    w0 = mem.read_u32(src)
+    w1 = mem.read_u32(pred)
+    a0 = (w0 & 255) - (w1 & 255)
+    a1 = ((w0 >> 8) & 255) - ((w1 >> 8) & 255)
+    a2 = ((w0 >> 16) & 255) - ((w1 >> 16) & 255)
+    a3 = (w0 >> 24) - (w1 >> 24)
+    w0 = mem.read_u32(src + ss)
+    w1 = mem.read_u32(pred + ps)
+    b0 = (w0 & 255) - (w1 & 255)
+    b1 = ((w0 >> 8) & 255) - ((w1 >> 8) & 255)
+    b2 = ((w0 >> 16) & 255) - ((w1 >> 16) & 255)
+    b3 = (w0 >> 24) - (w1 >> 24)
+    w0 = mem.read_u32(src + 2 * ss)
+    w1 = mem.read_u32(pred + 2 * ps)
+    c0 = (w0 & 255) - (w1 & 255)
+    c1 = ((w0 >> 8) & 255) - ((w1 >> 8) & 255)
+    c2 = ((w0 >> 16) & 255) - ((w1 >> 16) & 255)
+    c3 = (w0 >> 24) - (w1 >> 24)
+    w0 = mem.read_u32(src + 3 * ss)
+    w1 = mem.read_u32(pred + 3 * ps)
+    d0 = (w0 & 255) - (w1 & 255)
+    d1 = ((w0 >> 8) & 255) - ((w1 >> 8) & 255)
+    d2 = ((w0 >> 16) & 255) - ((w1 >> 16) & 255)
+    d3 = (w0 >> 24) - (w1 >> 24)
+    # rows
+    s0 = a0 + a3
+    s1 = a1 + a2
+    s2 = a1 - a2
+    s3 = a0 - a3
+    a0 = s0 + s1
+    a1 = 2 * s3 + s2
+    a2 = s0 - s1
+    a3 = s3 - 2 * s2
+    s0 = b0 + b3
+    s1 = b1 + b2
+    s2 = b1 - b2
+    s3 = b0 - b3
+    b0 = s0 + s1
+    b1 = 2 * s3 + s2
+    b2 = s0 - s1
+    b3 = s3 - 2 * s2
+    s0 = c0 + c3
+    s1 = c1 + c2
+    s2 = c1 - c2
+    s3 = c0 - c3
+    c0 = s0 + s1
+    c1 = 2 * s3 + s2
+    c2 = s0 - s1
+    c3 = s3 - 2 * s2
+    s0 = d0 + d3
+    s1 = d1 + d2
+    s2 = d1 - d2
+    s3 = d0 - d3
+    d0 = s0 + s1
+    d1 = 2 * s3 + s2
+    d2 = s0 - s1
+    d3 = s3 - 2 * s2
+    # columns
+    s0 = a0 + d0
+    s1 = b0 + c0
+    s2 = b0 - c0
+    s3 = a0 - d0
+    mem.write_i64(lev, s0 + s1)
+    mem.write_i64(lev + 32, 2 * s3 + s2)
+    mem.write_i64(lev + 64, s0 - s1)
+    mem.write_i64(lev + 96, s3 - 2 * s2)
+    s0 = a1 + d1
+    s1 = b1 + c1
+    s2 = b1 - c1
+    s3 = a1 - d1
+    mem.write_i64(lev + 8, s0 + s1)
+    mem.write_i64(lev + 40, 2 * s3 + s2)
+    mem.write_i64(lev + 72, s0 - s1)
+    mem.write_i64(lev + 104, s3 - 2 * s2)
+    s0 = a2 + d2
+    s1 = b2 + c2
+    s2 = b2 - c2
+    s3 = a2 - d2
+    mem.write_i64(lev + 16, s0 + s1)
+    mem.write_i64(lev + 48, 2 * s3 + s2)
+    mem.write_i64(lev + 80, s0 - s1)
+    mem.write_i64(lev + 112, s3 - 2 * s2)
+    s0 = a3 + d3
+    s1 = b3 + c3
+    s2 = b3 - c3
+    s3 = a3 - d3
+    mem.write_i64(lev + 24, s0 + s1)
+    mem.write_i64(lev + 56, 2 * s3 + s2)
+    mem.write_i64(lev + 88, s0 - s1)
+    mem.write_i64(lev + 120, s3 - 2 * s2)
+    if first != 0:
+        mem.write_i64(dc_out, mem.read_i64(lev))
+        mem.write_i64(lev, 0)
+    n = 0
+    i = first * 8
+    while i < 128:
+        c = mem.read_i64(lev + i)
+        m = c >> 63
+        q = (((c ^ m) - m) * mem.read_i64(qt + i) + f) >> qbits
+        if q != 0:
+            if q > LEVEL_LIMIT:
+                q = LEVEL_LIMIT
+            n += 1
+        mem.write_i64(lev + i, (q ^ m) - m)
+        i += 8
+    return n
+
+def luma_dc_quant(dc: int, mf0: int, f: int, qbits: int, lev: int) -> int:
+    """Hadamard transform and quantisation of the 16 Intra16x16 DC values (in
+    block raster order). Returns the number of non-zero levels."""
+    had4(dc, lev)
+    n = 0
+    i = 0
+    while i < 128:
+        c = mem.read_i64(lev + i)
+        c = (c + 1) >> 1
+        m = c >> 63
+        q = (((c ^ m) - m) * mf0 + 2 * f) >> (qbits + 1)
+        if q != 0:
+            if q > LEVEL_LIMIT:
+                q = LEVEL_LIMIT
+            n += 1
+        mem.write_i64(lev + i, (q ^ m) - m)
+        i += 8
+    return n
+
+def had4(src: int, dst: int):
+    """dst = A src A with the 4x4 Hadamard matrix of 8.5.10."""
+    k = 0
+    while k < 32:
+        a = mem.read_i64(src + k)
+        b = mem.read_i64(src + k + 32)
+        c = mem.read_i64(src + k + 64)
+        d = mem.read_i64(src + k + 96)
+        mem.write_i64(dst + k, a + b + c + d)
+        mem.write_i64(dst + k + 32, a + b - c - d)
+        mem.write_i64(dst + k + 64, a - b - c + d)
+        mem.write_i64(dst + k + 96, a - b + c - d)
+        k += 8
+    k = 0
+    while k < 128:
+        a = mem.read_i64(dst + k)
+        b = mem.read_i64(dst + k + 8)
+        c = mem.read_i64(dst + k + 16)
+        d = mem.read_i64(dst + k + 24)
+        mem.write_i64(dst + k, a + b + c + d)
+        mem.write_i64(dst + k + 8, a + b - c - d)
+        mem.write_i64(dst + k + 16, a - b - c + d)
+        mem.write_i64(dst + k + 24, a - b + c - d)
+        k += 32
+
+def luma_dc_scale(lev: int, ls: int, qp: int, dc: int):
+    """Decoder side of the Intra16x16 DC levels (8.5.10): ls is
+    16 * normAdjust4x4(qp % 6, 0, 0); dc receives the 16 scaled values."""
+    had4(lev, dc)
+    i = 0
+    while i < 128:
+        v = mem.read_i64(dc + i) * ls
+        if qp >= 36:
+            v = v * (1 << (qp // 6 - 6))
+        else:
+            v = (v + (1 << (5 - qp // 6))) >> (6 - qp // 6)
+        mem.write_i64(dc + i, v)
+        i += 8
+
+def chroma_dc_quant(dc: int, mf0: int, f: int, qbits: int, lev: int) -> int:
+    """2x2 transform and quantisation of the four chroma DC values; lev
+    receives four i64 levels. Returns the number of non-zero levels."""
+    a = mem.read_i64(dc)
+    b = mem.read_i64(dc + 8)
+    c = mem.read_i64(dc + 16)
+    d = mem.read_i64(dc + 24)
+    mem.write_i64(lev, a + b + c + d)
+    mem.write_i64(lev + 8, a - b + c - d)
+    mem.write_i64(lev + 16, a + b - c - d)
+    mem.write_i64(lev + 24, a - b - c + d)
+    n = 0
+    i = 0
+    while i < 32:
+        v = mem.read_i64(lev + i)
+        m = v >> 63
+        q = (((v ^ m) - m) * mf0 + 2 * f) >> (qbits + 1)
+        if q != 0:
+            if q > LEVEL_LIMIT:
+                q = LEVEL_LIMIT
+            n += 1
+        mem.write_i64(lev + i, (q ^ m) - m)
+        i += 8
+    return n
+
+def chroma_dc_scale(lev: int, scale: int, dc: int):
+    """Decoder side (8.5.11): scale is normAdjust4x4(qpc % 6, 0, 0) <<
+    (qpc // 6)."""
+    a = mem.read_i64(lev)
+    b = mem.read_i64(lev + 8)
+    c = mem.read_i64(lev + 16)
+    d = mem.read_i64(lev + 24)
+    mem.write_i64(dc, ((a + b + c + d) * scale) >> 1)
+    mem.write_i64(dc + 8, ((a - b + c - d) * scale) >> 1)
+    mem.write_i64(dc + 16, ((a + b - c - d) * scale) >> 1)
+    mem.write_i64(dc + 24, ((a - b - c + d) * scale) >> 1)
+
+def recon_block(lev: int, dq: int, dc: int, has_dc: int, pred: int, ps: int, dst: int, ds: int):
+    """dst = clip(pred + inverse transform of the scaled levels). dq is the
+    table of 16 scale factors. With has_dc != 0 the value dc replaces the
+    scaled DC coefficient (Intra16x16 and chroma)."""
+    a0 = mem.read_i64(lev) * mem.read_i64(dq)
+    a1 = mem.read_i64(lev + 8) * mem.read_i64(dq + 8)
+    a2 = mem.read_i64(lev + 16) * mem.read_i64(dq + 16)
+    a3 = mem.read_i64(lev + 24) * mem.read_i64(dq + 24)
+    b0 = mem.read_i64(lev + 32) * mem.read_i64(dq + 32)
+    b1 = mem.read_i64(lev + 40) * mem.read_i64(dq + 40)
+    b2 = mem.read_i64(lev + 48) * mem.read_i64(dq + 48)
+    b3 = mem.read_i64(lev + 56) * mem.read_i64(dq + 56)
+    c0 = mem.read_i64(lev + 64) * mem.read_i64(dq + 64)
+    c1 = mem.read_i64(lev + 72) * mem.read_i64(dq + 72)
+    c2 = mem.read_i64(lev + 80) * mem.read_i64(dq + 80)
+    c3 = mem.read_i64(lev + 88) * mem.read_i64(dq + 88)
+    d0 = mem.read_i64(lev + 96) * mem.read_i64(dq + 96)
+    d1 = mem.read_i64(lev + 104) * mem.read_i64(dq + 104)
+    d2 = mem.read_i64(lev + 112) * mem.read_i64(dq + 112)
+    d3 = mem.read_i64(lev + 120) * mem.read_i64(dq + 120)
+    if has_dc != 0:
+        a0 = dc
+    # rows
+    e0 = a0 + a2
+    e1 = a0 - a2
+    e2 = (a1 >> 1) - a3
+    e3 = a1 + (a3 >> 1)
+    a0 = e0 + e3
+    a1 = e1 + e2
+    a2 = e1 - e2
+    a3 = e0 - e3
+    e0 = b0 + b2
+    e1 = b0 - b2
+    e2 = (b1 >> 1) - b3
+    e3 = b1 + (b3 >> 1)
+    b0 = e0 + e3
+    b1 = e1 + e2
+    b2 = e1 - e2
+    b3 = e0 - e3
+    e0 = c0 + c2
+    e1 = c0 - c2
+    e2 = (c1 >> 1) - c3
+    e3 = c1 + (c3 >> 1)
+    c0 = e0 + e3
+    c1 = e1 + e2
+    c2 = e1 - e2
+    c3 = e0 - e3
+    e0 = d0 + d2
+    e1 = d0 - d2
+    e2 = (d1 >> 1) - d3
+    e3 = d1 + (d3 >> 1)
+    d0 = e0 + e3
+    d1 = e1 + e2
+    d2 = e1 - e2
+    d3 = e0 - e3
+    # columns
+    e0 = a0 + c0 + 32
+    e1 = a0 - c0 + 32
+    e2 = (b0 >> 1) - d0
+    e3 = b0 + (d0 >> 1)
+    a0 = (e0 + e3) >> 6
+    b0 = (e1 + e2) >> 6
+    c0 = (e1 - e2) >> 6
+    d0 = (e0 - e3) >> 6
+    e0 = a1 + c1 + 32
+    e1 = a1 - c1 + 32
+    e2 = (b1 >> 1) - d1
+    e3 = b1 + (d1 >> 1)
+    a1 = (e0 + e3) >> 6
+    b1 = (e1 + e2) >> 6
+    c1 = (e1 - e2) >> 6
+    d1 = (e0 - e3) >> 6
+    e0 = a2 + c2 + 32
+    e1 = a2 - c2 + 32
+    e2 = (b2 >> 1) - d2
+    e3 = b2 + (d2 >> 1)
+    a2 = (e0 + e3) >> 6
+    b2 = (e1 + e2) >> 6
+    c2 = (e1 - e2) >> 6
+    d2 = (e0 - e3) >> 6
+    e0 = a3 + c3 + 32
+    e1 = a3 - c3 + 32
+    e2 = (b3 >> 1) - d3
+    e3 = b3 + (d3 >> 1)
+    a3 = (e0 + e3) >> 6
+    b3 = (e1 + e2) >> 6
+    c3 = (e1 - e2) >> 6
+    d3 = (e0 - e3) >> 6
+    add_row(dst, pred, a0, a1, a2, a3)
+    add_row(dst + ds, pred + ps, b0, b1, b2, b3)
+    add_row(dst + 2 * ds, pred + 2 * ps, c0, c1, c2, c3)
+    add_row(dst + 3 * ds, pred + 3 * ps, d0, d1, d2, d3)
+
+def add_row(dst: int, pred: int, r0: int, r1: int, r2: int, r3: int):
+    w = mem.read_u32(pred)
+    r0 += w & 255
+    r1 += (w >> 8) & 255
+    r2 += (w >> 16) & 255
+    r3 += w >> 24
+    if (r0 | r1 | r2 | r3) & -256 != 0:
+        if r0 < 0:
+            r0 = 0
+        elif r0 > 255:
+            r0 = 255
+        if r1 < 0:
+            r1 = 0
+        elif r1 > 255:
+            r1 = 255
+        if r2 < 0:
+            r2 = 0
+        elif r2 > 255:
+            r2 = 255
+        if r3 < 0:
+            r3 = 0
+        elif r3 > 255:
+            r3 = 255
+    mem.write_u32(dst, r0 | (r1 << 8) | (r2 << 16) | (r3 << 24))
+
+def cavlc_block(w: EncBits, lev: int, first: int, max_coeff: int, nc: int, sc: int) -> int:
+    """residual_block_cavlc(). nc is -1 for a chroma DC block (lev holds four
+    levels in scan order); otherwise lev is a 4x4 raster block coded from
+    zig-zag position first. sc holds 32 i64 words of scratch. Returns
+    TotalCoeff."""
+    total = 0
+    last = -1
+    i = max_coeff - 1
+    while i >= 0:
+        v = 0
+        if nc < 0:
+            v = mem.read_i64(lev + 8 * i)
+        else:
+            v = mem.read_i64(lev + 8 * ZIGZAG4[i + first])
+        if v != 0:
+            if total == 0:
+                last = i
+            mem.write_i64(sc + 8 * total, v)
+            mem.write_i64(sc + 128 + 8 * total, i)
+            total += 1
+        i -= 1
+    t1 = 0
+    while t1 < 3 and t1 < total:
+        v = mem.read_i64(sc + 8 * t1)
+        if v != 1 and v != -1:
+            break
+        t1 += 1
+    if nc < 0:
+        k = t1 * 5 + total
+        eb_u(w, CTC_LEN[k], CTC_CODE[k])
+    else:
+        k = t1 * 17 + total
+        if nc < 2:
+            eb_u(w, CT0_LEN[k], CT0_CODE[k])
+        elif nc < 4:
+            eb_u(w, CT1_LEN[k], CT1_CODE[k])
+        elif nc < 8:
+            eb_u(w, CT2_LEN[k], CT2_CODE[k])
+        elif total == 0:
+            eb_u(w, 6, 3)
+        else:
+            eb_u(w, 6, ((total - 1) << 2) | t1)
+    if total == 0:
+        return 0
+    i = 0
+    while i < t1:
+        eb_u(w, 1, (mem.read_i64(sc + 8 * i) >> 63) & 1)
+        i += 1
+    suffix = 0
+    if total > 10 and t1 < 3:
+        suffix = 1
+    i = t1
+    while i < total:
+        level = mem.read_i64(sc + 8 * i)
+        mag = level
+        code = 2 * level - 2
+        if level < 0:
+            mag = 0 - level
+            code = 2 * mag - 1
+        if i == t1 and t1 < 3:
+            code -= 2
+        if suffix == 0:
+            if code < 14:
+                eb_u(w, code + 1, 1)
+            elif code < 30:
+                eb_u(w, 15, 1)
+                eb_u(w, 4, code - 14)
+            else:
+                eb_u(w, 16, 1)
+                eb_u(w, 12, code - 30)
+            suffix = 1
+        elif code < (15 << suffix):
+            eb_u(w, (code >> suffix) + 1, 1)
+            eb_u(w, suffix, code)
+        else:
+            eb_u(w, 16, 1)
+            eb_u(w, 12, code - (15 << suffix))
+        if mag > (3 << (suffix - 1)) and suffix < 6:
+            suffix += 1
+        i += 1
+    zeros = last + 1 - total
+    if total < max_coeff:
+        if nc < 0:
+            o = TZC_OFF[total] + zeros
+            eb_u(w, TZC_LEN[o], TZC_CODE[o])
+        else:
+            o = TZ_OFF[total] + zeros
+            eb_u(w, TZ_LEN[o], TZ_CODE[o])
+    i = 0
+    while i < total - 1 and zeros > 0:
+        run = mem.read_i64(sc + 128 + 8 * i) - mem.read_i64(sc + 136 + 8 * i) - 1
+        row = zeros
+        if row > 7:
+            row = 7
+        o = RUN_OFF[row] + run
+        eb_u(w, RUN_LEN[o], RUN_CODE[o])
+        zeros -= run
+        i += 1
+    return total

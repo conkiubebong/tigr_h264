@@ -1,0 +1,180 @@
+# In-loop deblocking (H.264 8.7) of one slice, with the restrictions of the
+# encoder: one QP per picture, one reference picture, one motion vector per
+# macroblock, no filtering across slice boundaries (idc 2).
+
+import mem
+from h264_tables import DB_ALPHA, DB_BETA, DB_TC0_1, DB_TC0_2, DB_TC0_3
+
+def lf_luma(q: int, step: int, line: int, bs: int, alpha: int, beta: int, tc0: int):
+    """Four luma lines across one edge segment; q is the address of q0 on the
+    first line."""
+    n = 0
+    while n < 4:
+        p0 = mem.read_u8(q - step)
+        q0 = mem.read_u8(q)
+        dpq = p0 - q0
+        if dpq < 0:
+            dpq = 0 - dpq
+        if dpq < alpha:
+            p1 = mem.read_u8(q - 2 * step)
+            q1 = mem.read_u8(q + step)
+            d1 = p1 - p0
+            if d1 < 0:
+                d1 = 0 - d1
+            d2 = q1 - q0
+            if d2 < 0:
+                d2 = 0 - d2
+            if d1 < beta and d2 < beta:
+                p2 = mem.read_u8(q - 3 * step)
+                q2 = mem.read_u8(q + 2 * step)
+                ap = p2 - p0
+                if ap < 0:
+                    ap = 0 - ap
+                aq = q2 - q0
+                if aq < 0:
+                    aq = 0 - aq
+                if bs < 4:
+                    tc = tc0
+                    if ap < beta:
+                        tc += 1
+                    if aq < beta:
+                        tc += 1
+                    delta = (((q0 - p0) * 4) + (p1 - q1) + 4) >> 3
+                    if delta < 0 - tc:
+                        delta = 0 - tc
+                    elif delta > tc:
+                        delta = tc
+                    if delta != 0:
+                        v = p0 + delta
+                        if v < 0:
+                            v = 0
+                        elif v > 255:
+                            v = 255
+                        mem.write_u8(q - step, v)
+                        v = q0 - delta
+                        if v < 0:
+                            v = 0
+                        elif v > 255:
+                            v = 255
+                        mem.write_u8(q, v)
+                    if ap < beta:
+                        dl = (p2 + ((p0 + q0 + 1) >> 1) - 2 * p1) >> 1
+                        if dl < 0 - tc0:
+                            dl = 0 - tc0
+                        elif dl > tc0:
+                            dl = tc0
+                        mem.write_u8(q - 2 * step, p1 + dl)
+                    if aq < beta:
+                        dl = (q2 + ((p0 + q0 + 1) >> 1) - 2 * q1) >> 1
+                        if dl < 0 - tc0:
+                            dl = 0 - tc0
+                        elif dl > tc0:
+                            dl = tc0
+                        mem.write_u8(q + step, q1 + dl)
+                else:
+                    small = dpq < ((alpha >> 2) + 2)
+                    if ap < beta and small:
+                        p3 = mem.read_u8(q - 4 * step)
+                        mem.write_u8(q - step, (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3)
+                        mem.write_u8(q - 2 * step, (p2 + p1 + p0 + q0 + 2) >> 2)
+                        mem.write_u8(q - 3 * step, (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3)
+                    else:
+                        mem.write_u8(q - step, (2 * p1 + p0 + q1 + 2) >> 2)
+                    if aq < beta and small:
+                        q3 = mem.read_u8(q + 3 * step)
+                        mem.write_u8(q, (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3)
+                        mem.write_u8(q + step, (p0 + q0 + q1 + q2 + 2) >> 2)
+                        mem.write_u8(q + 2 * step, (2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3)
+                    else:
+                        mem.write_u8(q, (2 * q1 + q0 + p1 + 2) >> 2)
+        q += line
+        n += 1
+
+def lf_chroma(q: int, step: int, line: int, bs: int, alpha: int, beta: int, tc0: int):
+    """Two chroma lines across one edge segment."""
+    n = 0
+    while n < 2:
+        p0 = mem.read_u8(q - step)
+        q0 = mem.read_u8(q)
+        dpq = p0 - q0
+        if dpq < 0:
+            dpq = 0 - dpq
+        if dpq < alpha:
+            p1 = mem.read_u8(q - 2 * step)
+            q1 = mem.read_u8(q + step)
+            d1 = p1 - p0
+            if d1 < 0:
+                d1 = 0 - d1
+            d2 = q1 - q0
+            if d2 < 0:
+                d2 = 0 - d2
+            if d1 < beta and d2 < beta:
+                if bs < 4:
+                    tc = tc0 + 1
+                    delta = (((q0 - p0) * 4) + (p1 - q1) + 4) >> 3
+                    if delta < 0 - tc:
+                        delta = 0 - tc
+                    elif delta > tc:
+                        delta = tc
+                    v = p0 + delta
+                    if v < 0:
+                        v = 0
+                    elif v > 255:
+                        v = 255
+                    mem.write_u8(q - step, v)
+                    v = q0 - delta
+                    if v < 0:
+                        v = 0
+                    elif v > 255:
+                        v = 255
+                    mem.write_u8(q, v)
+                else:
+                    mem.write_u8(q - step, (2 * p1 + p0 + q1 + 2) >> 2)
+                    mem.write_u8(q, (2 * q1 + q0 + p1 + 2) >> 2)
+        q += line
+        n += 1
+
+def lf_tc0(qp: int, bs: int) -> int:
+    if bs == 1:
+        return DB_TC0_1[qp]
+    if bs == 2:
+        return DB_TC0_2[qp]
+    if bs == 3:
+        return DB_TC0_3[qp]
+    return 0
+
+def lf_edge(y: int, u: int, v: int, ys: int, cs: int, bs4: int, vertical: int, qp: int, qpc: int, e: int):
+    """Filter edge e (0..3) of one macroblock. bs4 packs the four boundary
+    strengths in 4-bit fields; y, u, v are the macroblock's top left samples."""
+    if bs4 == 0:
+        return
+    alpha = DB_ALPHA[qp]
+    beta = DB_BETA[qp]
+    if alpha != 0:
+        s = 0
+        while s < 4:
+            bs = (bs4 >> (4 * s)) & 15
+            if bs != 0:
+                if vertical != 0:
+                    lf_luma(y + 4 * s * ys + 4 * e, 1, ys, bs, alpha, beta, lf_tc0(qp, bs))
+                else:
+                    lf_luma(y + 4 * e * ys + 4 * s, ys, 1, bs, alpha, beta, lf_tc0(qp, bs))
+            s += 1
+    if (e & 1) != 0:
+        return
+    alpha = DB_ALPHA[qpc]
+    beta = DB_BETA[qpc]
+    if alpha == 0:
+        return
+    s = 0
+    while s < 4:
+        bs = (bs4 >> (4 * s)) & 15
+        if bs != 0:
+            tc0 = lf_tc0(qpc, bs)
+            if vertical != 0:
+                lf_chroma(u + 2 * s * cs + 2 * e, 1, cs, bs, alpha, beta, tc0)
+                lf_chroma(v + 2 * s * cs + 2 * e, 1, cs, bs, alpha, beta, tc0)
+            else:
+                lf_chroma(u + 2 * e * cs + 2 * s, cs, 1, bs, alpha, beta, tc0)
+                lf_chroma(v + 2 * e * cs + 2 * s, cs, 1, bs, alpha, beta, tc0)
+        s += 1

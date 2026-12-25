@@ -1,0 +1,277 @@
+# Slices encoded by worker processes (Windows x64).
+#
+# Tigr is not thread-safe, so the pool starts further copies of the running
+# executable. The session block is a named file mapping; each process takes
+# the next slice number from an atomic counter until none is left, so the
+# owner encodes slices too and the stream does not depend on who encoded
+# what. Workers belong to a kill-on-close job object and die with the owner.
+#
+# A program that uses the pool must call h264pool_worker_main() before
+# anything else and return if it gives True.
+
+import mem
+import sys
+from h264.encode.session import H_QUIT, H_PARENT
+from h264.encode.slice import SliceEnc, se_attach, se_release, se_encode_slice
+from h264.encode.encoder import H264EncConfig, H264Encoder, h264enc_check, h264enc_session_bytes, h264enc_open_at, h264enc_close, h264enc_begin, h264enc_end
+
+H_NEXT: int = 104           # header word: next slice to hand out
+WORKER_FLAG: str = "--h264enc-worker"
+WAIT_MS: int = 10000
+
+@extern("C", dll="kernel32.dll")
+def CloseHandle(h: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def CreateFileMappingW(file: int, attrs: int, protect: u32, size_high: u32, size_low: u32, name: list[u16]) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def OpenFileMappingW(access: u32, inherit: i32, name: list[u16]) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def MapViewOfFile(mapping: int, access: u32, off_high: u32, off_low: u32, size: int) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def UnmapViewOfFile(addr: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def CreateEventW(attrs: int, manual_reset: i32, initial: i32, name: list[u16]) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def SetEvent(h: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def WaitForSingleObject(handle: int, timeout: u32) -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def CreateProcessW(application: list[u16], command: list[u16], process_attrs: int, thread_attrs: int, inherit_handles: i32, flags: u32, environment: int, directory: int, startup: list[int], info: list[int]) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def ResumeThread(thread: int) -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def TerminateProcess(handle: int, code: u32) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def CreateJobObjectW(attrs: int, name: int) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def SetInformationJobObject(job: int, info_class: i32, info: list[u8], size: u32) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def AssignProcessToJobObject(job: int, process: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetModuleFileNameW(module: int, buf: list[u16], size: u32) -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcessId() -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetTickCount64() -> int:
+    pass
+
+class H264Pool:
+    enc: H264Encoder
+    mapping: int
+    base: int
+    job: int
+    workers: int            # processes besides this one
+    go: list[int]           # auto-reset events, one pair per worker
+    done: list[int]
+    process: list[int]
+    broken: int             # 1: a worker was lost; close the pool
+
+    def __init__(self) -> None:
+        self.enc = H264Encoder()
+        self.mapping = 0
+        self.base = 0
+        self.job = 0
+        self.workers = 0
+        self.go = []
+        self.done = []
+        self.process = []
+        self.broken = 0
+
+def named_event(name: str) -> int:
+    w: list[u16] = name.encode_utf16z()
+    return CreateEventW(0, i32(0), i32(0), w)
+
+def h264pool_open(p: H264Pool, cfg: H264EncConfig, processes: int) -> bool:
+    """Open an encoder whose slices are shared by `processes` processes, this
+    one included. cfg.slices should be at least `processes`, preferably
+    twice that, so that the load evens out. False: invalid configuration or
+    the workers could not be started."""
+    if h264enc_check(cfg) != "" or processes < 1:
+        return False
+    pid = int(GetCurrentProcessId())
+    name = "Local\\tigr_h264_" + str(pid) + "_" + str(GetTickCount64())
+    wide: list[u16] = name.encode_utf16z()
+    size = h264enc_session_bytes(cfg)
+    p.mapping = CreateFileMappingW(-1, 0, u32(4), u32(size >> 32), u32(size & 4294967295), wide)
+    if p.mapping == 0:
+        return False
+    p.base = MapViewOfFile(p.mapping, u32(6), u32(0), u32(0), 0)
+    if p.base == 0:
+        CloseHandle(p.mapping)
+        p.mapping = 0
+        return False
+    h264enc_open_at(p.enc, cfg, p.base)
+    mem.write_u64(p.base + H_PARENT, pid)
+    p.job = CreateJobObjectW(0, 0)
+    # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, LimitFlags = KILL_ON_JOB_CLOSE
+    info: list[u8] = bytearray(144)
+    info.write_u32_le(16, 8192)
+    if p.job == 0 or int(SetInformationJobObject(p.job, i32(9), info, u32(144))) == 0:
+        h264pool_close(p)
+        return False
+    path: list[u16] = []
+    path.resize(32768)
+    n = int(GetModuleFileNameW(0, path, u32(32768)))
+    exe = path.decode_utf16(n)
+    k = 0
+    while k < processes - 1:
+        go = named_event(name + "_go" + str(k))
+        done = named_event(name + "_done" + str(k))
+        p.go.append(go)
+        p.done.append(done)
+        line = "\"" + exe + "\" " + WORKER_FLAG + " " + name + " " + str(k)
+        if not spawn_worker(p, exe, line):
+            h264pool_close(p)
+            return False
+        k += 1
+    p.workers = processes - 1
+    # every worker signals once it has attached
+    k = 0
+    while k < p.workers:
+        if int(WaitForSingleObject(p.done[k], u32(WAIT_MS))) != 0:
+            h264pool_close(p)
+            return False
+        k += 1
+    return True
+
+def spawn_worker(p: H264Pool, exe: str, line: str) -> bool:
+    app_w: list[u16] = exe.encode_utf16z()
+    line_w: list[u16] = line.encode_utf16z()
+    startup: list[int] = [104, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    info: list[int] = [0, 0, 0]
+    # CREATE_SUSPENDED | CREATE_NO_WINDOW: in the job before it can run
+    if int(CreateProcessW(app_w, line_w, 0, 0, i32(0), u32(4 | 134217728), 0, 0, startup, info)) == 0:
+        return False
+    if int(AssignProcessToJobObject(p.job, info[0])) == 0:
+        TerminateProcess(info[0], u32(1))
+        CloseHandle(info[0])
+        CloseHandle(info[1])
+        return False
+    ResumeThread(info[1])
+    CloseHandle(info[1])
+    p.process.append(info[0])
+    return True
+
+def take_slices(c: SliceEnc, base: int):
+    while True:
+        s = mem.atomic_add(base + H_NEXT, 1)
+        if s >= c.lay.slices:
+            return
+        se_encode_slice(c, s)
+
+def h264pool_encode(p: H264Pool, y: int, y_stride: int, u: int, u_stride: int, v: int, v_stride: int, out: int, cap: int) -> int:
+    """As h264enc_encode. -1 also when a worker stopped answering (p.broken
+    is then 1)."""
+    if p.broken != 0:
+        return -1
+    e = p.enc
+    h264enc_begin(e, y, y_stride, u, u_stride, v, v_stride)
+    mem.atomic_store(p.base + H_NEXT, 0)
+    mem.fence()
+    k = 0
+    while k < p.workers:
+        SetEvent(p.go[k])
+        k += 1
+    take_slices(e.slicer, p.base)
+    k = 0
+    while k < p.workers:
+        if int(WaitForSingleObject(p.done[k], u32(WAIT_MS))) != 0:
+            p.broken = 1
+            return -1
+        k += 1
+    mem.fence()
+    return h264enc_end(e, out, cap)
+
+def h264pool_close(p: H264Pool):
+    if p.base != 0:
+        mem.write_u64(p.base + H_QUIT, 1)
+        for go in p.go:
+            SetEvent(go)
+    for h in p.process:
+        if int(WaitForSingleObject(h, u32(2000))) != 0:
+            TerminateProcess(h, u32(1))
+        CloseHandle(h)
+    for h in p.go:
+        CloseHandle(h)
+    for h in p.done:
+        CloseHandle(h)
+    p.process.clear()
+    p.go.clear()
+    p.done.clear()
+    p.workers = 0
+    if p.job != 0:
+        CloseHandle(p.job)
+        p.job = 0
+    if p.base != 0:
+        h264enc_close(p.enc)
+        UnmapViewOfFile(p.base)
+        p.base = 0
+    if p.mapping != 0:
+        CloseHandle(p.mapping)
+        p.mapping = 0
+
+def h264pool_worker_main() -> bool:
+    """True if this process was started as a pool worker; it has then already
+    done its work and should exit."""
+    args = sys.argv
+    if len(args) < 4 or args[1] != WORKER_FLAG:
+        return False
+    name = args[2]
+    index = args[3]
+    wide: list[u16] = name.encode_utf16z()
+    mapping = OpenFileMappingW(u32(6), i32(0), wide)
+    if mapping == 0:
+        return True
+    base = MapViewOfFile(mapping, u32(6), u32(0), u32(0), 0)
+    if base == 0:
+        return True
+    go = named_event(name + "_go" + index)
+    done = named_event(name + "_done" + index)
+    c = SliceEnc()
+    se_attach(c, base)
+    SetEvent(done)
+    while True:
+        # the job object ends this process if the owner disappears
+        WaitForSingleObject(go, u32(4294967295))
+        mem.fence()
+        if mem.read_u64(base + H_QUIT) != 0:
+            break
+        take_slices(c, base)
+        mem.fence()
+        SetEvent(done)
+    se_release(c)
+    UnmapViewOfFile(base)
+    CloseHandle(mapping)
+    return True

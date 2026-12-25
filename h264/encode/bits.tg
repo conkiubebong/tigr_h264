@@ -1,0 +1,93 @@
+# MSB-first bit writer over raw memory, and NAL unit framing (Annex B).
+# The encoder cannot use h264_bitwriter here: its buffers are lists, and a
+# slice is written by a process that only shares raw memory with its parent.
+
+import mem
+
+class EncBits:
+    base: int           # RBSP buffer
+    cap: int            # its size in bytes
+    n: int              # whole bytes written
+    acc: int            # pending bits (fewer than 8 between calls)
+    nbits: int
+    overflow: int       # 1: the buffer was too small; the RBSP is incomplete
+
+    def __init__(self) -> None:
+        self.base = 0
+        self.cap = 0
+        self.n = 0
+        self.acc = 0
+        self.nbits = 0
+        self.overflow = 0
+
+def eb_reset(w: EncBits):
+    w.n = 0
+    w.acc = 0
+    w.nbits = 0
+    w.overflow = 0
+
+def eb_u(w: EncBits, n: int, v: int):
+    """Write the n (0..32) low bits of v."""
+    acc = (w.acc << n) | (v & ((1 << n) - 1))
+    nb = w.nbits + n
+    pos = w.n
+    while nb >= 8:
+        nb -= 8
+        if pos < w.cap:
+            mem.write_u8(w.base + pos, acc >> nb)
+            pos += 1
+        else:
+            w.overflow = 1
+    w.n = pos
+    w.nbits = nb
+    w.acc = acc & ((1 << nb) - 1)
+
+def eb_bit(w: EncBits, b: int):
+    eb_u(w, 1, b)
+
+def eb_ue(w: EncBits, v: int):
+    """Exp-Golomb ue(v) for 0 <= v < 65535."""
+    x = v + 1
+    k = 1
+    while (x >> k) != 0:
+        k += 1
+    eb_u(w, 2 * k - 1, x)
+
+def eb_se(w: EncBits, v: int):
+    if v > 0:
+        eb_ue(w, 2 * v - 1)
+    else:
+        eb_ue(w, 0 - 2 * v)
+
+def eb_trailing(w: EncBits):
+    """rbsp_trailing_bits()."""
+    eb_u(w, 1, 1)
+    if w.nbits != 0:
+        eb_u(w, 8 - w.nbits, 0)
+
+def eb_emit_nal(w: EncBits, dst: int, cap: int, ref_idc: int, nal_type: int) -> int:
+    """Frame the finished RBSP as start code, NAL header and escaped payload.
+    Returns the number of bytes written to dst, or -1 if it does not fit."""
+    size = w.n
+    if w.overflow != 0 or size + size // 2 + 8 > cap:
+        return -1
+    mem.write_u32(dst, 0x01000000)
+    mem.write_u8(dst + 4, ref_idc * 32 + nal_type)
+    o = dst + 5
+    src = w.base
+    zeros = 0
+    i = 0
+    while i < size:
+        b = mem.read_u8(src + i)
+        if zeros >= 2 and b <= 3:
+            mem.write_u8(o, 3)
+            o += 1
+            zeros = 0
+        mem.write_u8(o, b)
+        o += 1
+        if b == 0:
+            zeros += 1
+        else:
+            zeros = 0
+        i += 1
+    return o - dst
