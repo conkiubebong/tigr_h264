@@ -8,8 +8,9 @@ returns its access unit (Annex B) immediately. Windows x64 native builds.
 The encoder uses the `mem` video kernels (`sad_u8_rect`, `sixtap_h_u8_rect`,
 `sixtap_v_u8_rect`, `avg_u8_span`, `dct4x4_u8`, `quant_i16_span`,
 `idct4x4_add_u8`). A compiler without them stops with
-`module mem has no function ...`; DaoMai 0.2.46 as released is one. There is no
-fallback. The parser and decoder of this module do not need them.
+`module mem has no function ...`. Use DaoMai 0.2.50 or later. That release has
+the kernels on x86-64 only, so the encoder does not build for ARM targets. There
+is no fallback. The parser and decoder of this module do not need them.
 
 ## One process
 

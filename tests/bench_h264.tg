@@ -1,4 +1,4 @@
-﻿# tigr_h264 / bench_h264.tg
+# tigr_h264 / bench_h264.tg
 #
 # Benchmark of the hot paths. Not part of run_tests.ps1.
 #     bench_h264 <file.h264> [passes] [oracle.yuv]
@@ -100,7 +100,8 @@ def main():
         i = i + 1
     print("rgb      ms/picture=" + str((time.monotonic() - t0) * 1000.0 / n))
     hsh = fnv_list(hsh, rgb)
-    buf: list[int] = [0] * h264_frame_size_i420(d)
+    buf: list[int] = []
+    buf.resize(h264_frame_size_i420(d))
     t0 = time.monotonic()
     i = 0
     while i < n:
@@ -108,7 +109,8 @@ def main():
         i = i + 1
     print("i420_into ms/picture=" + str((time.monotonic() - t0) * 1000.0 / n))
     hsh = fnv_list(hsh, buf)
-    rbuf: list[int] = [0] * (d.out_width * d.out_height * 3)
+    rbuf: list[int] = []
+    rbuf.resize(d.out_width * d.out_height * 3)
     t0 = time.monotonic()
     i = 0
     while i < n:

@@ -1,6 +1,6 @@
 # tigr_h264
 
-Parse H.264 bitstreams and decode video frames, written in Tigr with no external Tigr packages. The decoder handles a [subset of H.264](h264/docs/supported-streams.md) (CAVLC, progressive, I and P slices) and reports what it cannot decode. The bitstream test runs on Windows x64 and Linux x64. A live [encoder](h264/docs/encoding.md) (Constrained Baseline, Windows x64) needs a compiler with the `mem` video kernels, which DaoMai 0.2.46 as released does not have.
+Parse H.264 bitstreams and decode video frames, written in Tigr with no external Tigr packages. The decoder handles a [subset of H.264](h264/docs/supported-streams.md) (CAVLC, progressive, I and P slices) and reports what it cannot decode. The bitstream test runs on Windows x64 and Linux x64. A live [encoder](h264/docs/encoding.md) (Constrained Baseline, Windows x64) needs DaoMai 0.2.50 or later (`mem` video kernels, x86-64 only).
 
 ## Install
 
