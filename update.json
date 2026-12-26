@@ -1,6 +1,6 @@
 {
   "name": "tigr_h264",
-  "description": "Parse H.264 bitstreams and decode video frames.",
+  "description": "Adds a live Constrained Baseline H.264 encoder (h264_encoder, h264_encoder_workers; Windows x64, DaoMai 0.2.50 or later). The parser and decoder are unchanged.",
   "summary": "Pure-Tigr H.264 bitstream parser and software decoder for a documented subset of streams, with Annex B splitting.",
   "domain": "video-audio",
   "use_when": "Parse or decode H.264 Annex B video on any platform; for hardware decoding on Windows use tigr_mfdecode.",
@@ -16,7 +16,7 @@
     "deblock",
     "codec"
   ],
-  "latest": "v0.4.1",
+  "latest": "v0.5.0",
   "versions": {
     "v0.2.2": {
       "dependencies": {},
@@ -40,6 +40,12 @@
       "url": "https://github.com/conkiubebong/tigr_h264/releases/download/v0.4.1/tigr_h264-v0.4.1.zip",
       "sha256": "61660a1851b8d0166b37d3f48486a747673a9e3a3fb5c3e3429d95d2c5626948",
       "date": "2026-12-23",
+      "dependencies": {}
+    },
+    "v0.5.0": {
+      "url": "https://github.com/conkiubebong/tigr_h264/releases/download/v0.5.0/tigr_h264-v0.5.0.zip",
+      "sha256": "2c6b2b45653122915ad9dcfaf1d481263512cb30089e29b09c6fcf0e087c26da",
+      "date": "2026-12-27",
       "dependencies": {}
     }
   },
